@@ -279,8 +279,10 @@ pub use ingredient::Ingredient;
 pub use manifest::{Manifest, SignatureInfo};
 pub use manifest_assertion::{ManifestAssertion, ManifestAssertionKind};
 pub use merkle_utils::{compute_merkle_proof, compute_merkle_root};
-pub use reader::{AssetBinding, AssetBindingKind, AssetBindingValidation, ClaimMaterial,
-    RawAssertion, RawAssertionKind, RawManifest, RawReference, RawReferenceCollection, Reader};
+pub use reader::{
+    AssetBinding, AssetBindingKind, AssetBindingValidation, ClaimMaterial, RawAssertion,
+    RawAssertionKind, RawManifest, RawReference, RawReferenceCollection, Reader,
+};
 #[doc(inline)]
 pub use resource_store::{ResourceRef, ResourceStore};
 #[doc(inline)]
