@@ -15,6 +15,26 @@ there is no private certificate-validation backport.
 
 ---
 
+## Reader: explicit store-only verification
+
+**Where:** `sdk/src/reader.rs` (`with_manifest_data` and generated async variant).
+
+**What:** Parse supplied JUMBF with the existing context-aware Store reader,
+then call the normal store verifier without subject media. Signatures, assertions
+and ingredient checks still run; media hashes remain unchecked. The normal
+Reader projection and selected-binding accessor are reused. Callers bound bytes
+before parsing, as for the paired API.
+
+**Why:** A store-only inspection must not hash its own JUMBF as if it were media
+and then discard the resulting failures. Upstream 0.91.11 exposes this combination
+only internally. Remove this wrapper when an equivalent upstream Reader API
+preserves the same store verification and unperformed binding distinction.
+Embedded input continues to use native `with_stream`; paired stores continue to
+use `with_manifest_data_and_stream`. Exclusion-boundary tests preserve their
+existing embedded/detached distinction without changing the verifier.
+
+---
+
 ## Certificate trust type fix
 
 **Where:** `sdk/src/crypto/cose/certificate_trust/openssl.rs`
@@ -299,3 +319,59 @@ source bytes, and generic add_assertion serializes custom CBOR assertions;
 neither provides this mechanism. Upstream main checked 2026-11-16 still lacks
 a public arbitrary Builder databox API. Remove this adapter when upstream
 provides an equivalent pre-sign API preserving exact salted references.
+
+
+## Reader: SDK-selected asset binding
+
+**Where:** `sdk/src/reader.rs`, `sdk/src/store/store_core.rs`, `sdk/src/lib.rs`.
+
+**What:** `Reader::selected_asset_binding(label)` exposes the existing SDK
+binding resolver and `Claim::hash_assertions` selection, including update
+inheritance, created-versus-gathered filtering, exact version/instance labels,
+effective algorithm and signed assertion projection. The resolver now retains
+its actual claim path; the verifier still consumes the same selected endpoint.
+The typed family supplies its positive status vocabulary. The current result
+requires a success at the exact selected assertion URI, with scoped failures
+winning; informational or historical statuses cannot supply that success.
+Missing/conflicting selection is an error. Selection is not authentication or
+source availability. Boxes/collections retain per-entry algorithm overrides.
+
+**Why:** Compound assets contain part hashes and supporting multi-asset maps.
+Reader's compact assertions omit some standard bindings; prefix-counting detailed
+JSON or rewalking updates in consumers cannot reproduce the SDK's selection.
+Consumers can now retain their trust/account/continuity policies over SDK facts.
+Remove this accessor when an upstream typed Reader API provides the same exact
+selection and current-result scope. Focused selector defenses are in Reader's
+`selected_asset_binding_preserves_sdk_selection_and_exact_current_scope` test;
+Core integration tests exercise ordinary containers, updates and the exact
+owned Pixel compound assets.
+
+
+## Reader: original selected claim and COSE material
+
+**Where:** `sdk/src/reader.rs`, `claim/claim_core.rs`,
+`store/store_core.rs` and `crypto/cose/sign1.rs`.
+
+**What:** `Reader::claim_material(label)` exposes the existing parsed Store's
+original imported CBOR, original COSE envelope, original uncompressed manifest
+box and SDK compression flag, without verification authority. Missing original
+bytes/labels refuse; locally reconstructed/JSON fields cannot fabricate them.
+The existing original-data/signature retention and Store selector remain the
+source. Store parsing additionally rejects repeated manifest labels and multiple
+signature payloads before they can silently collapse to one selected identity.
+`parse_cose_sign1_original` uses the existing coset decoder without replacing the
+attached payload; the normal verification parser retains its tagged detached
+verification behavior. Certificate extraction reuses `cert_chain_from_sign1`; its legacy unprotected
+header fallback now recognizes registered integer label 33 as well as text
+`x5chain`, matching its protected-header handling and the replaced host inputs.
+Chains declared in both headers remain refused. This restores credential
+candidate compatibility, without treating an unprotected chain as authority.
+
+**Why:** Backend issuance requires a hash of verbatim claim bytes, while
+credential lookup needs untrusted DER candidates. Display JSON and the
+verification helper's supplied payload cannot preserve these identities.
+The inspected public Reader/COSE surface has no equivalent original-material
+accessor. Remove these additive APIs when upstream exposes the same retained
+bytes and exact selection/ambiguity contract. Hosts retain complete-envelope,
+depth/resource and compressed-format admission policy. No expanded format,
+source authorization, trust or certificate-purpose qualification is implied.
