@@ -1792,16 +1792,16 @@ fn test_c2md_manifest_preserved_on_round_trip() {
 
 #[test]
 fn test_manifest_box_hash_uses_box_uuid_not_label() {
-    use crate::utils::test::create_test_store;
+    use crate::{hash_utils::hash_by_alg, utils::test::create_test_store};
 
     // Core boxes (claim, signature, assertion store) are located by their
-    // JUMBF type UUID, so the manifest box hash must be regenerated from the
-    // same UUIDs. Relabeling the signature box as `c2pa.databoxes` while
-    // leaving its type UUID intact must not change the manifest box hash: if
-    // the box order were derived from the label, the signature box would be
-    // dropped from the regenerated manifest and byte-distinct parents could
-    // collapse to the same hash, defeating ingredient validation
-    // (vuln-37402).
+    // JUMBF type UUID, so box ordering and regenerated manifest boxes must be
+    // derived from those UUIDs rather than labels: relabeling the signature box
+    // as `c2pa.databoxes` while leaving its type UUID intact must not drop the
+    // signature box on regeneration (vuln-37402). At the same time, this fork
+    // preserves imported raw manifest bytes while unchanged, so the unsalted
+    // manifest box hash covers the exact raw payload and byte-distinct
+    // manifests never collapse to the same hash.
     let store = create_test_store().unwrap();
     let jumbf = store.to_jumbf_internal(0).unwrap();
 
@@ -1834,9 +1834,41 @@ fn test_manifest_box_hash_uses_box_uuid_not_label() {
         .get_manifest_box_hashes(tampered_pc)
         .manifest_box_hash;
 
+    // 1. Box order and regenerated (salted) manifest hashes follow box UUIDs,
+    //    never labels, so the relabeled signature box is retained.
     assert_eq!(
+        baseline_pc.get_box_order(),
+        tampered_pc.get_box_order(),
+        "manifest box order must be derived from box UUIDs, not labels"
+    );
+    let salt = vec![1u8; 16];
+    let regenerated_baseline =
+        Store::calc_manifest_box_hash(baseline_pc, Some(salt.clone()), baseline_pc.alg()).unwrap();
+    let regenerated_tampered =
+        Store::calc_manifest_box_hash(tampered_pc, Some(salt), tampered_pc.alg()).unwrap();
+    assert_eq!(
+        regenerated_baseline, regenerated_tampered,
+        "regenerated manifest box hash must be derived from box UUIDs, not labels"
+    );
+
+    // 2. Preserved raw manifest bytes keep exact byte identity: the mutated
+    //    label hashes to the actual raw manifest box payload, not the baseline.
+    let box_size = |data: &[u8], offset: usize| {
+        u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize
+    };
+    let manifest_offset = 8 + box_size(&patched, 8);
+    let expected_raw_hash = hash_by_alg(
+        tampered_pc.alg(),
+        &patched[manifest_offset + 8..manifest_offset + box_size(&patched, manifest_offset)],
+        None,
+    );
+    assert_eq!(
+        tampered_hash, expected_raw_hash,
+        "preserved manifest box hash must cover the actual raw manifest payload"
+    );
+    assert_ne!(
         baseline_hash, tampered_hash,
-        "manifest box hash must be derived from box UUIDs, not labels"
+        "byte-distinct preserved manifests must not collapse to the same hash"
     );
 }
 
