@@ -73,7 +73,7 @@ jobs:
 
       - name: Run release-plz (publish)
         id: release-plz
-        uses: MarcoIeni/release-plz-action@aec534bbd8631793b9b3b8f1ee6cd886c322e17f # v0.5.133
+        uses: MarcoIeni/release-plz-action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
           verbose: true
@@ -133,7 +133,7 @@ jobs:
           toolchain: stable
 
       - name: Run release-plz (release-pr)
-        uses: MarcoIeni/release-plz-action@aec534bbd8631793b9b3b8f1ee6cd886c322e17f # v0.5.133
+        uses: MarcoIeni/release-plz-action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
           verbose: true
