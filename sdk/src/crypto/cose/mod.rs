@@ -18,10 +18,14 @@
 mod certificate_info;
 pub use certificate_info::CertificateInfo;
 
+mod cawg;
+pub(crate) use cawg::{trusted_cawg_timestamp, trusted_cawg_timestamp_token};
+
 mod certificate_trust;
 
 mod cose_signer;
-pub(crate) use cose_signer::{AsyncCoseSigner, CoseSigner, RawSignerCoseSigner};
+pub use cose_signer::AsyncCoseSigner;
+pub(crate) use cose_signer::{CoseSigner, RawSignerCoseSigner};
 
 mod certificate_trust_policy;
 pub use certificate_trust_policy::{
@@ -45,6 +49,7 @@ pub use sign::CosePayload;
 pub(crate) use sign::{cose_reserve_size, sign, sign_async};
 
 mod sign1;
+#[allow(deprecated)]
 pub use sign1::{
     cert_chain_from_sign1, parse_cose_sign1, parse_cose_sign1_original, signing_alg_from_sign1,
     signing_time_from_sign1, signing_time_from_sign1_async,

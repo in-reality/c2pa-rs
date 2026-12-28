@@ -308,7 +308,7 @@ impl Manifest {
     /// # fn main() -> Result<()> {
     /// #[cfg(feature = "file_io")]
     /// {
-    ///     let reader = Reader::from_file("tests/fixtures/CA.jpg")?;
+    ///     let reader = Reader::default().with_file("tests/fixtures/CA.jpg")?;
     ///     let manifest = reader.active_manifest().unwrap();
     ///     let actions: Actions = manifest.find_assertion(Actions::LABEL)?;
     ///     for action in actions.actions {
@@ -664,6 +664,11 @@ impl Manifest {
                     let uri = to_assertion_uri(manifest_label, label);
                     validation_log.push_current_uri(&uri);
                     let identity_assertion: IdentityAssertion = ma.to_assertion()?;
+                    partial_claim.manifest_timestamp = store.trusted_cawg_timestamp_for_assertion(
+                        claim,
+                        &claim_assertion.label(),
+                        &mut StatusTracker::default(),
+                    )?;
                     let value: Option<serde_json::Value> = if _sync {
                         identity_assertion
                             .validate_partial_claim(&partial_claim, validation_log, context)
@@ -718,7 +723,8 @@ impl Manifest {
             claim.signature_info_async().await
         };
 
-        manifest.signature_info = match si {
+        #[allow(deprecated)]
+        let signature_info = match si {
             Some(signature_info) => Some(SignatureInfo {
                 alg: signature_info.alg,
                 issuer: signature_info.issuer_org,
@@ -731,6 +737,8 @@ impl Manifest {
             }),
             None => None,
         };
+
+        manifest.signature_info = signature_info;
 
         let log = validation_log.logged_items();
         for item in log.iter().skip(options.validation_cursor) {

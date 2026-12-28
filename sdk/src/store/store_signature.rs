@@ -34,7 +34,7 @@ impl Store {
     /// Return OCSP info if available
     // Currently only called from manifest_store behind a feature flag but this is allowable
     // anywhere so allow dead code here for future uses to compile
-    #[allow(dead_code)]
+    #[allow(dead_code, deprecated)]
     #[async_generic]
     pub fn get_ocsp_status(&self, context: &Context) -> Option<String> {
         let claim = self
@@ -92,15 +92,16 @@ impl Store {
         claim: &Claim,
         signer: &dyn AsyncSigner,
         box_size: usize,
-        settings: &Settings,
+        context: &Context,
     ))]
     pub fn sign_claim(
         &self,
         claim: &Claim,
         signer: &dyn Signer,
         box_size: usize,
-        settings: &Settings,
+        context: &Context,
     ) -> Result<Vec<u8>> {
+        let settings = context.settings();
         let claim_bytes = claim.data()?;
 
         // no verification of timestamp trust while signing
@@ -118,7 +119,7 @@ impl Store {
                 // Let the signer do all the COSE processing and return the structured COSE data.
                 return signer.sign(&claim_bytes); // do not verify remote signers (we never did)
             } else {
-                cose_sign(signer, &claim_bytes, box_size, tss, &adjusted_settings)
+                cose_sign(signer, &claim_bytes, box_size, tss, context)
             }
         } else {
             if signer.direct_cose_handling() {
@@ -126,7 +127,7 @@ impl Store {
                 return signer.sign(claim_bytes.clone()).await;
             // do not verify remote signers (we never did)
             } else {
-                cose_sign_async(signer, &claim_bytes, box_size, tss, settings).await
+                cose_sign_async(signer, &claim_bytes, box_size, tss, context).await
             }
         };
         match result {
@@ -245,7 +246,9 @@ impl Store {
 
                 let sign1 = parse_cose_sign1(&sig, &data, validation_log)?;
 
-                let ocsp_response_der = if _sync {
+                // OCSP status codes refer to the claim signature box
+                validation_log.push_current_uri(claim.signature_uri());
+                let ocsp_response = if _sync {
                     fetch_and_check_ocsp_response(
                         &sign1,
                         &data,
@@ -253,8 +256,7 @@ impl Store {
                         None,
                         validation_log,
                         context,
-                    )?
-                    .ocsp_der
+                    )
                 } else {
                     fetch_and_check_ocsp_response_async(
                         &sign1,
@@ -264,9 +266,10 @@ impl Store {
                         validation_log,
                         context,
                     )
-                    .await?
-                    .ocsp_der
+                    .await
                 };
+                validation_log.pop_current_uri();
+                let ocsp_response_der = ocsp_response?.ocsp_der;
 
                 if !ocsp_response_der.is_empty() {
                     oscp_response_ders.push((manifest_label, ocsp_response_der));

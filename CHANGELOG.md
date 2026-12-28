@@ -5,9 +5,172 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-As of December 2025 and until the 1.0.0 version is released, the CAI team will only make minor version changes (incrementing the `x` in `0.x.0`) if breaking changes are made. Features will now result in a patch version change (incrementing the `y` in `0.x.y`). This brings us into closer compliance with typical SemVer practice (and follows the default behavior of [`release-plz`](https://release-plz.dev/docs/config#the-features_always_increment_minor-field).
+Until the 1.0.0 version is released, the CAI team will only make minor version changes (incrementing the `x` in `0.x.0`) if breaking changes are made. Features will now result in a patch version change (incrementing the `y` in `0.x.y`). This brings us into closer compliance with typical SemVer practice (and follows the default behavior of [`release-plz`](https://release-plz.dev/docs/config#the-features_always_increment_minor-field).
+
+## [0.92.9](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.8...c2pa-v0.92.9)
+_18 December 2026_
+
+### Documented
+
+* Update changelog in stable with info from release notes ([#3188](https://github.com/contentauth/c2pa-rs/pull/3188))
+
+### Fixed
+
+* Resolve indirect EF dictionaries when locating manifests (backport #3199) ([#3222](https://github.com/contentauth/c2pa-rs/pull/3222))
+
+## [0.92.8](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.7...c2pa-v0.92.8)
+_11 December 2026_
+
+### Fixed
+
+* Backport multipart hash fallback to stable (backport #3183) ([#3194](https://github.com/contentauth/c2pa-rs/pull/3194))
+
+## [0.92.7](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.6...c2pa-v0.92.7)
+_10 December 2026_
+
+### Fixed
+
+* Backport compressed PDF manifest decoding to stable ([#2923](https://github.com/contentauth/c2pa-rs/pull/2923)) ([#3191](https://github.com/contentauth/c2pa-rs/pull/3191))
+
+## [0.92.6](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.5...c2pa-v0.92.6)
+_09 December 2026_
+
+### Fixed
+
+* Extend CAWG interim trust through December 2027 (backport #3184) ([#3185](https://github.com/contentauth/c2pa-rs/pull/3185))
+
+## [0.92.5](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.4...c2pa-v0.92.5)
+_03 December 2026_
+
+### Added
+
+* Support asynchronous remote CAWG X.509 signers (backport #3167) ([#3168](https://github.com/contentauth/c2pa-rs/pull/3168))
+
+## [0.92.4](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.3...c2pa-v0.92.4)
+_01 December 2026_
+
+### Fixed
+
+* Write `[Content_Types].xml` for proper OPC support (Office formats) (backport #3139) ([#3164](https://github.com/contentauth/c2pa-rs/pull/3164))
+* Normalize zip headers before hashing (backport #3150) ([#3163](https://github.com/contentauth/c2pa-rs/pull/3163))
+* Replacing manifest in ZIP instead of removing last file entry (backport #3129) ([#3155](https://github.com/contentauth/c2pa-rs/pull/3155))
+* Bump ed25519-dalek to 3.0 to clear RUSTSEC-2026-0620 (backport #3158) ([#3161](https://github.com/contentauth/c2pa-rs/pull/3161))
 
 ## [Unreleased]
+
+## [0.92.10](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.9...c2pa-v0.92.10)
+_21 December 2026_
+
+### Fixed
+
+* Deprecate chrono-based date APIs before 0.93 ([#3106](https://github.com/contentauth/c2pa-rs/pull/3106))
+
+### Deprecated
+
+* The chrono-based signing-time and timestamp-verification functions (sync and async), `CertificateInfo::date`, `OcspResponse::{next_update, revoked_at}`, `VerifiedIdentity::verified_at`, and `IcaCredential::{valid_from, valid_until}` carry advance compiler warnings for their change or removal in **0.93.0 (scheduled for mid-January 2027)**. These notices are a stable-line security exception because chrono is unmaintained (RUSTSEC-2026-0543). Existing signatures and behavior are unchanged; the `time::OffsetDateTime` replacements are not yet available on stable. See the [Rust migration guide](sdk/src/lib.rs) and [#3105](https://github.com/contentauth/c2pa-rs/pull/3105) for the planned type changes and rejection of leap-second timestamp inputs.
+## [0.92.3](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.2...c2pa-v0.92.3)
+_25 November 2026_
+
+### Fixed
+
+* Refresh ingredient archive validation results (backport #3146) ([#3152](https://github.com/contentauth/c2pa-rs/pull/3152))
+* *(sdk)* Do not report free/skip padding as additional BMFF hash exclusions (backport #3121) ([#3134](https://github.com/contentauth/c2pa-rs/pull/3134))
+
+### Other
+
+* Characterize ASN.1 time boundaries and OCSP request bytes (backport #3131) ([#3135](https://github.com/contentauth/c2pa-rs/pull/3135))
+
+### Updated dependencies
+
+* Zip from v9.3.0 -> v9.6.1 (backport #3095) ([#3103](https://github.com/contentauth/c2pa-rs/pull/3103))
+
+## [0.92.2](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.1...c2pa-v0.92.2)
+_16 November 2026_
+
+### Fixed
+
+* Allowed list only goes to trust kind supporting it (C2PA 2.5 13.4.3) (backport #3091) ([#3094](https://github.com/contentauth/c2pa-rs/pull/3094))
+* If collection hash has no URIs, report malformed error (backport #3088) ([#3092](https://github.com/contentauth/c2pa-rs/pull/3092))
+
+## [0.92.1](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.92.0...c2pa-v0.92.1)
+_13 November 2026_
+
+### Fixed
+
+* Apply a default timeout to SDK HTTP requests (CAI-14227) (backport #3063) ([#3082](https://github.com/contentauth/c2pa-rs/pull/3082))
+* Report incomplete C2PA APP11 manifests (backport #2922) ([#3078](https://github.com/contentauth/c2pa-rs/pull/3078))
+
+## [0.92.0](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.91.11...c2pa-v0.92.0)
+_11 November 2026_
+
+### Breaking changes
+
+* **Deprecated constructors and thread-local settings APIs removed** ([#2751](https://github.com/contentauth/c2pa-rs/pull/2751)) — APIs deprecated in 0.91.0 or earlier are now removed. Replace `Builder::new()` with `Builder::default()`, or use `Builder::from_context(context)` for custom settings and signing configuration. Replace `Builder::from_json(json)` and `Builder::from_archive(stream)` with `.with_definition(json)` and `.with_archive(stream)` on a context-backed builder. Replace `Reader::from_stream` / `from_file` and the other deprecated reader constructors with `Reader::from_context(context).with_stream(...)` / `.with_file(...)` and the corresponding `with_*` methods. Use `Builder::add_ingredient_from_stream` instead of constructing standalone ingredients with `Ingredient::new` / `new_v2`.
+* **Settings and trust configuration must be passed explicitly** ([#2751](https://github.com/contentauth/c2pa-rs/pull/2751)) — replace `Settings::from_file` / `from_string` / `from_toml` with `Settings::new().with_file(...)` / `.with_json(...)` / `.with_toml(...)`, then pass the result to `Context::new().with_settings(settings)` and use that context for readers and builders. These instance-based methods do not update thread-local state. Configure signing through the context rather than `Settings::signer()` or `SignerSettings::signer()`. The deprecated Rust `Trust::user_anchors` and `Trust::trust_anchors` fields are removed; use `trust.anchors` entries instead. Serialize a settings instance with `toml::to_string(&settings)` / `toml::to_string_pretty(&settings)` rather than the removed static TOML helpers.
+* **Embeddable-signing APIs replaced** ([#2751](https://github.com/contentauth/c2pa-rs/pull/2751)) — replace `Builder::data_hashed_placeholder` with `Builder::placeholder`. Replace `sign_data_hashed_embeddable` / `sign_box_hashed_embeddable` with `update_hash_from_stream` followed by `sign_embeddable`; embed the placeholder before hashing when using the placeholder workflow. Replace the static `Builder::composed_manifest` with `builder.compose_manifest(...)` so composition uses the builder's context.
+* **Deprecated assertion helpers and constants removed** ([#2751](https://github.com/contentauth/c2pa-rs/pull/2751)) — replace `Action::instance_id()` / `set_instance_id(...)` with `ingredient_ids()` / `add_ingredient_id(...)`, using `parameters.ingredientIds[]` in assertion JSON. Replace `set_changed` and the legacy `changed` field with `changes`; the deprecated `actors` field and its accessors are removed. Replace `c2pa_reason` string constants with `C2paReason` variants, `WATERMARKED` with `WATERMARKED_BOUND` or `WATERMARKED_UNBOUND`, and `ASSERTION_DATAHASH_REDACTED` with `ASSERTION_HARDBINDING_REDACTED`. Use an asset reference assertion instead of `SoftBinding::url()` and the `region` field instead of `SoftBinding::extent()`. These are Rust API removals, not a requirement to rewrite previously signed assets.
+* **Custom timestamp requests now receive the signing context** ([#3012](https://github.com/contentauth/c2pa-rs/pull/3012)) — implementations and callers of both `Signer::send_timestamp_request` and `AsyncSigner::send_timestamp_request` must accept/pass an additional `context: &Context` argument. Forward that context rather than creating a fresh default context, so timestamp requests use the caller's HTTP resolver and network policy. Configure `core.time_stamp_request_attempts` (default `3`, at least `1`), `core.time_stamp_request_timeout_in_ms` (default `10000`, positive), and `core.time_stamp_retry_delay_in_ms` (default `500`) on the signing context. Set attempts to `1` to disable retries; retries apply only to blocking requests outside browser WASM, while async requests are sent once.
+* **Collection-hash Rust representation now matches the specification** ([#3018](https://github.com/contentauth/c2pa-rs/pull/3018)) — `CollectionHash::uris` changes from `HashMap<PathBuf, UriHashedDataMap>` to `Vec<UriHashedDataMap>`, and each entry now has a required `uri: String` field. Replace map insertion and `(path, metadata)` iteration with entries carrying their URI, use `UriHashedDataMap::new(uri)` to initialize an entry, and use `collection.get("relative/path")` for lookup. URI path separators are `/` on every platform. Both the standard array and legacy map encodings remain readable; the array serialization fix already shipped in 0.91.10, but this Rust type change is new in 0.92.0.
+
+### Removed API migration details
+
+This release removes Rust and C APIs previously marked for removal in 0.92.0. Migrate callers to the explicit `Context` APIs and the unified embeddable signing workflow before upgrading.
+
+| Removed API area | Replacement |
+|---|---|
+| Context-free `Builder` and `Reader` constructors | `Builder::default()` / `Reader::default()` with methods such as `with_definition`, `with_archive`, `with_stream`, and `with_file` |
+| Thread-local `Settings` configuration and signer access | Configure `Settings` on a `Context`, then pass the context to `Builder` or `Reader` |
+| Legacy DataHash/BoxHash split-signing and manifest-composition methods | Use `Builder::placeholder()`, `update_hash_from_stream()`, and `sign_embeddable()` |
+| Legacy `Ingredient` constructors and wrapper APIs | Deserialize an ingredient definition and load it using the active stream-based APIs |
+| Context-free C constructors, settings/signer helpers, and typed free functions | Use context-based C APIs and `c2pa_free()` |
+
+Several deprecated assertion fields, constants, and accessors were also removed. Consult the current Rust API and C headers for the supported assertion and ownership interfaces.
+
+### Added
+
+* Refactor is_zero implementation ([#1615](https://github.com/contentauth/c2pa-rs/pull/1615))
+* Staple OCSP responses for the signing certificate chain ([#2954](https://github.com/contentauth/c2pa-rs/pull/2954))
+
+### Documented
+
+* *(sdk)* Note that missing and non-UTF8 Organization both become None ([#2665](https://github.com/contentauth/c2pa-rs/pull/2665))
+
+### Fixed
+
+* Compile with Rust version 1.100 (backport #3042) ([#3044](https://github.com/contentauth/c2pa-rs/pull/3044))
+* *(sdk)* Isolate rejected TSA profile diagnostics ([#3031](https://github.com/contentauth/c2pa-rs/pull/3031))
+* *(sdk)* Bound OCSP fetch allocation and reject oversized bodies ([#3030](https://github.com/contentauth/c2pa-rs/pull/3030))
+* Verify RSA-PSS and SKI timestamp signers ([#3015](https://github.com/contentauth/c2pa-rs/pull/3015))
+* *(sdk)* Accept issuer-signed OCSP responses without embedded certificates ([#3019](https://github.com/contentauth/c2pa-rs/pull/3019))
+* *(sdk)* Honor the configured EKU list for claim signers ([#2854](https://github.com/contentauth/c2pa-rs/pull/2854))
+* Enforce CAWG interim certificate policy and cutoff ([#3024](https://github.com/contentauth/c2pa-rs/pull/3024))
+* Isolate OCSP evidence collection diagnostics ([#3023](https://github.com/contentauth/c2pa-rs/pull/3023))
+* *(sdk)* Find `x5chain` by either label and reject malformed chains ([#2895](https://github.com/contentauth/c2pa-rs/pull/2895))
+* Preserve numeric arrays and CBOR bytes in JSON reports ([#2998](https://github.com/contentauth/c2pa-rs/pull/2998))
+* Add built-in EKUs by default ([#2755](https://github.com/contentauth/c2pa-rs/pull/2755))
+* Add deprecation warning log for v1 claim signing ([#2937](https://github.com/contentauth/c2pa-rs/pull/2937))
+* Remove redundant dhat bench ([#2942](https://github.com/contentauth/c2pa-rs/pull/2942))
+* Decrease MAX_HASH_BUF to 16MB ([#2734](https://github.com/contentauth/c2pa-rs/pull/2734))
+* Ensure generator actions are created_actions ([#2720](https://github.com/contentauth/c2pa-rs/pull/2720))
+* Use claim signature URI for OCSP status codes ([#2728](https://github.com/contentauth/c2pa-rs/pull/2728))
+* Report CBOR byte strings correctly in crJSON output ([#2672](https://github.com/contentauth/c2pa-rs/pull/2672))
+
+### Other
+
+* Cover a signing certificate with no Organization attribute ([#2662](https://github.com/contentauth/c2pa-rs/pull/2662))
+* Expand X.509, RFC 3161, COSE and OCSP coverage ([#2903](https://github.com/contentauth/c2pa-rs/pull/2903))
+* Replace 4 GiB hash range test with a 32-bit-only check ([#2859](https://github.com/contentauth/c2pa-rs/pull/2859))
+
+### Updated dependencies
+
+* CodSpeed to latest ([#2940](https://github.com/contentauth/c2pa-rs/pull/2940))
+
+### Deprecated
+
+* C2PA v1 claim signing is deprecated in 0.92.0 and will be removed in 0.93.0,
+  scheduled for mid-January 2027. Omit `claim_version` or set it to `2` to sign
+  C2PA v2 claims. Reading and validating existing v1 claims is unaffected. See
+  the [migration guide](docs/c2pa-v1-signing-migration.md).
 
 ## [0.91.11](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.91.10...c2pa-v0.91.11)
 _04 November 2026_
@@ -308,6 +471,17 @@ _21 September 2026_
 * Bump sha1 from 0.10.7 to 0.11.0 ([#2456](https://github.com/contentauth/c2pa-rs/pull/2456))
 * Bump der from 0.7.10 to 0.8.0, add new features for gated APIs ([#2358](https://github.com/contentauth/c2pa-rs/pull/2358))
 
+## [0.90.23](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.90.22...c2pa-v0.90.23)
+_10 November 2026_
+
+### Fixed
+
+* Allow large errors across v0.90 Clippy targets
+* Allow large SDK errors in remaining v0.90 targets
+* Allow large SDK errors in v0.90 tooling
+* Backport eMudhra TLS distrust updates to v0.90 ([#3043](https://github.com/contentauth/c2pa-rs/pull/3043))
+* Make v0.90 buildable with current tooling ([#3047](https://github.com/contentauth/c2pa-rs/pull/3047))
+
 ## [0.90.22](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.90.21...c2pa-v0.90.22)
 _10 September 2026_
 
@@ -575,6 +749,33 @@ _11 June 2026_
 
 * Remove some long deprecated APIs ([#2206](https://github.com/contentauth/c2pa-rs/pull/2206))
 
+### Removal of deprecated APIs
+
+Release 0.88.0 removes several long-deprecated APIs. These are breaking changes; update your code before upgrading.
+
+#### Rust API
+
+The following `Ingredient` methods and types have been removed:
+
+| Removed | Use instead |
+|---|---|
+| `Ingredient::from_file(path)` | Open the file and call `Ingredient::from_stream(format, &mut stream)` |
+| `Ingredient::from_file_with_folder(path, folder)` | `Ingredient::from_stream(format, &mut stream)` |
+| `Ingredient::from_file_with_options(path, options)` | `Ingredient::from_stream(format, &mut stream)` + builder setter methods |
+| `Ingredient::from_memory(format, bytes)` | `Ingredient::from_stream(format, &mut std::io::Cursor::new(bytes))` |
+| `Ingredient::set_memory_thumbnail(format, bytes)` | `Ingredient::set_thumbnail(format, bytes)` |
+| `IngredientOptions`, `DefaultOptions` | Use builder setter methods directly on `Ingredient` |
+
+#### C FFI
+
+The following C API functions have been removed:
+
+| Removed | Use instead |
+|---|---|
+| `c2pa_read_file` | `c2pa_reader_from_context()` |
+| `c2pa_read_ingredient_file` | `c2pa_reader_from_context()` |
+| `c2pa_sign_file` | `c2pa_builder_from_context()` |
+
 ## [0.87.0](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.86.1...c2pa-v0.87.0)
 _11 June 2026_
 
@@ -798,6 +999,49 @@ _14 April 2026_
 * Wrap Error::NotImplemented in Err() for wasip1 tempfile_builder ([#2037](https://github.com/contentauth/c2pa-rs/pull/2037))
 * Limit the maximum number of assertions allowed for C2PA Manifest ([#1951](https://github.com/contentauth/c2pa-rs/pull/1951))
 
+### Deprecation of thread-local settings APIs
+
+Release 0.79.4 deprecates all legacy thread-local configuration APIs in favor of explicit [`Context`](https://docs.rs/c2pa/latest/c2pa/struct.Context.html)-based equivalents. These are not breaking changes: All deprecated methods retain their original behavior and continue to work, but will produce compiler warnings. Note that some of these deprecated methods were subsequently removed in [Version 0.88.0](#0880).
+
+### Rust API
+
+`Builder::default()` and `Reader::default()` are now the idiomatic way to construct with default settings, replacing the more verbose `Builder::from_context(Context::new())` and `Reader::from_context(Context::new())`.
+
+The following APIs were deprecated in 0.79.4 and removed in 0.92.0:
+
+| Deprecated | Use instead |
+|---|---|
+| `Builder::new()` | `Builder::default()` |
+| `Builder::from_json(json)` | `Builder::default().with_definition(json)` |
+| `Builder::from_archive(stream)` | `Builder::default().with_archive(stream)` |
+| `Reader::from_stream(format, stream)` | `Reader::default().with_stream(format, stream)` |
+| `Reader::from_file(path)` | `Reader::default().with_file(path)` |
+| `Reader::from_manifest_data_and_stream(...)` | `Reader::default().with_manifest_data_and_stream(...)` |
+| `Reader::from_fragmented_files(path, fragments)` | `Reader::default().with_fragmented_files(path, fragments)` |
+| `Settings::from_toml(toml)` | `Settings::new().with_toml(toml)` |
+| `Settings::from_string(str, format)` | `Settings::new().with_json(str)` or `Settings::new().with_toml(str)` |
+| `Settings::signer()` | Configure a signer on a `Context` and pass it to `Builder::from_context` |
+
+To use custom settings, create a `Context` with `Context::new().with_settings(...)` and pass it to `Builder::from_context(context)` or `Reader::from_context(context)`.
+
+### C FFI
+
+The following C API functions were deprecated in 0.79.4 and removed in 0.92.0:
+
+| Deprecated | Use instead |
+|---|---|
+| `c2pa_load_settings` | `c2pa_settings_new()` + `c2pa_context_builder_set_settings()` |
+| `c2pa_reader_from_stream` | `c2pa_reader_from_context()` |
+| `c2pa_reader_from_file` | `c2pa_reader_from_context()` |
+| `c2pa_reader_from_manifest_data_and_stream` | `c2pa_reader_from_context()` + `c2pa_reader_with_manifest_data_and_stream()` |
+| `c2pa_builder_from_json` | `c2pa_builder_from_context()` + `c2pa_builder_set_definition()` |
+| `c2pa_builder_from_archive` | `c2pa_builder_from_context()` + `c2pa_builder_with_archive()` |
+| `c2pa_signer_from_settings` | `c2pa_context_builder_set_signer()` |
+| `c2pa_read_file`, `c2pa_read_ingredient_file`, `c2pa_sign_file` | Context-based equivalents (removed in [Version 0.88.0](#0880)) |
+| `c2pa_reader_free`, `c2pa_builder_free`, `c2pa_string_free`, `c2pa_manifest_bytes_free`, `c2pa_signer_free`, `c2pa_release_string`, `c2pa_signature_free` | `c2pa_free()` |
+
+The corresponding C and C++ declarations have been removed from the headers.
+
 ## [0.79.3](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.79.2...c2pa-v0.79.3)
 _09 April 2026_
 
@@ -950,6 +1194,33 @@ _04 March 2026_
 ### Added
 
 * Embeddable manifest API with Context/Settings, CAWG and BMFF.v3 support. ([#1847](https://github.com/contentauth/c2pa-rs/pull/1847))
+
+### Embeddable API
+
+Release [0.77.0](https://github.com/contentauth/c2pa-rs/releases/tag/c2pa-v0.77.0) adds a new embeddable manifest API with `Context`/`Settings`, CAWG, and BMFF.v3 support. For details, see [Embeddable signing API](docs/embeddable-api.md).
+
+### API changes for C2PA 2.2
+
+`Reader` has some new methods:
+- `validation_state()` returns `ValidationState`, which can be `Invalid`, `Valid`, or `Trusted`. Use this method instead of checking for `validation_status() = None`.
+- `validation_results()` returns `ValidationResults`, which is a more complete form of `ValidationStatus` and returns `success`, `informational`, and `failure` codes for the active manifest and ingredients. `ValidationStatus` is deprecated in favor of `ValidationResults`.
+
+`Ingredient` now supports a `validation_results()` method and a `validation_results` field.
+
+An `AssetType` assertion is now supported.
+
+### C2PA v2 claims
+
+> [!NOTE]
+> The library now supports [C2PA v2 claims](https://spec.c2pa.org/specifications/specifications/2.3/specs/C2PA_Specification.html#_claims) by default. V2 claims have many new checks and status codes.
+
+Additionally:
+
+- The `title()` and `format()` methods of both `Manifest` and `Ingredient` objects now return an `Option<String>` because in v2 claims, `title` is optional and `format` does not exist.
+- The first `action` must be `c2pa.created` or `c2pa.opened` (which requires an ingredient).
+
+> [!WARNING]
+> Implementations should not generate deprecated v1 claims. If needed, though, you can generate v1 claims by setting the `Builder` manifest definition `claim_version` field to `1`.
 
 ## [0.76.2](https://github.com/contentauth/c2pa-rs/compare/c2pa-v0.76.1...c2pa-v0.76.2)
 _03 March 2026_

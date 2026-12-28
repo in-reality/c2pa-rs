@@ -415,8 +415,8 @@ impl CertificateTrustPolicy {
     /// dotted-decimal notation (one per line) and configures the trust handler
     /// to accept certificates that are issued with one of those EKUs.
     ///
-    /// IMPORTANT: The trust configuration will always accept the default set of
-    /// OIDs descfibed in the C2PA Technical Specification.
+    /// OIDs are added to the current set. Use [`Self::clear_ekus`] to remove
+    /// configured and built-in EKUs before adding a replacement set.
     ///
     /// This function will quietly ignore any invalid input, such as a non-UTF8
     /// input or lines within the input such as comments or blank lines that can
@@ -435,7 +435,7 @@ impl CertificateTrustPolicy {
         }
     }
 
-    // does the CTP require any mandatory EKUs?  If so, the certificate must have at least one of them to be valid
+    // All configured mandatory EKUs must be present in an end-entity certificate.
     pub(crate) fn has_mandatory_ekus(&self) -> bool {
         !self.mandatory_ekus.is_empty()
     }
@@ -563,9 +563,19 @@ impl CertificateTrustPolicy {
         true
     }
 
-    /// Return `true` if the EKU OID is allowed.
+    /// Return the first allowed EKU OID, if any.
+    ///
+    /// Claim-signing EKUs follow the configured set, including any built-in
+    /// defaults that were loaded. For legacy compatibility, emailProtection is
+    /// also allowed when that set is empty. timeStamping and OCSPSigning remain
+    /// allowed here; end-entity role checks additionally require mandatory EKUs.
     pub(crate) fn has_allowed_eku<'a>(&self, eku: &'a ExtendedKeyUsage) -> Option<Oid<'a>> {
-        if eku.email_protection {
+        if eku.email_protection
+            && (self.additional_ekus.is_empty()
+                || self
+                    .additional_ekus
+                    .contains(&EMAIL_PROTECTION_OID.to_id_string()))
+        {
             return Some(EMAIL_PROTECTION_OID.clone());
         }
 
@@ -576,9 +586,6 @@ impl CertificateTrustPolicy {
         if eku.ocsp_signing {
             return Some(OCSP_SIGNING_OID.clone());
         }
-
-        // TO REVIEW: Earlier implementation used the last match; this one uses the
-        // first. Does that make a difference?
 
         for extra_oid in eku.other.iter().as_ref() {
             let extra_oid_str = extra_oid.to_string();
@@ -672,6 +679,8 @@ impl fmt::Display for InvalidCertificateError {
 impl Error for InvalidCertificateError {}
 
 static EMAIL_PROTECTION_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .4);
+#[cfg(test)]
+static C2PA_CLAIM_SIGNING_OID: Oid<'static> = oid!(1.3.6 .1 .4 .1 .62558 .2 .1);
 static TIMESTAMPING_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .8);
 static OCSP_SIGNING_OID: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .3 .9);
 
@@ -734,6 +743,104 @@ mod tests {
     fn impl_debug() {
         let ctp = CertificateTrustPolicy::new();
         let _ = format!("{ctp:#?}");
+    }
+
+    #[test]
+    fn trust_list_kinds_and_named_anchor_sets_preserve_configuration() {
+        use crate::settings::TrustListKind;
+        for (kind, expected) in [
+            (TrustListKind::Manifest, TrustAnchorType::Manifest),
+            (TrustListKind::TSA, TrustAnchorType::TSA),
+            (TrustListKind::CAWG, TrustAnchorType::CAWG),
+        ] {
+            assert_eq!(TrustAnchorType::from(kind), expected);
+        }
+
+        let cert_pem = include_bytes!("../../../tests/fixtures/certs/ed25519.pub");
+        let certs = crate::crypto::cert_chain_pem_to_der(cert_pem).unwrap();
+        let escaped = String::from_utf8_lossy(cert_pem).replace('\n', "\\n");
+        let mut policy = CertificateTrustPolicy::new();
+        for kind in [
+            TrustAnchorType::Manifest,
+            TrustAnchorType::TSA,
+            TrustAnchorType::CAWG,
+        ] {
+            policy
+                .add_trust_anchors(
+                    escaped.as_bytes(),
+                    "urn:test:anchors",
+                    kind,
+                    Some("1.2.3".into()),
+                )
+                .unwrap();
+            let anchor = policy.get_anchor_set(kind, "urn:test:anchors").unwrap();
+            assert_eq!(anchor.trust_anchor_ders, certs);
+            assert_eq!(anchor.trust_config.as_deref(), Some("1.2.3"));
+            assert_eq!(anchor.trust_anchor_type, kind);
+        }
+
+        assert_eq!(policy.signing_trust_anchors().len(), 1);
+        assert_eq!(policy.tsa_trust_anchors().len(), 1);
+        assert_eq!(policy.cawg_trust_anchors().len(), 1);
+        assert!(policy
+            .get_anchor_set(TrustAnchorType::TSA, "urn:missing")
+            .is_none());
+        assert!(policy
+            .get_anchor_set(TrustAnchorType::EndEntity, "urn:test:anchors")
+            .is_none());
+        policy.add_mandatory_ekus(&[0xff]);
+        assert!(!policy.has_mandatory_ekus());
+        policy.add_mandatory_ekus(b"# comment\nnot an OID\n\n1.3.6.1.5.5.7.3.4\n");
+        assert!(policy.verify_mandatory_ekus(&email_eku()));
+        assert!(!policy.verify_mandatory_ekus(&time_stamping_eku()));
+    }
+
+    #[c2pa_test_async]
+    async fn passthrough_is_explicit_and_empty_policy_does_not_grant_trust() {
+        let chain = test_cert_chain(SigningAlg::Ed25519);
+        let policy = CertificateTrustPolicy::passthrough();
+        assert_eq!(
+            policy
+                .check_certificate_trust(&chain[1..], &chain[0], Some(0))
+                .unwrap(),
+            (TrustAnchorType::NoCheck, String::new())
+        );
+        assert_eq!(
+            policy
+                .check_certificate_trust_async(&chain[1..], &chain[0], Some(0))
+                .await
+                .unwrap(),
+            (TrustAnchorType::NoCheck, String::new())
+        );
+        let policy = CertificateTrustPolicy::new();
+        assert_eq!(
+            policy.check_certificate_trust(&chain[1..], &chain[0], None),
+            Err(CertificateTrustError::CertificateNotTrusted)
+        );
+        assert_eq!(
+            policy
+                .check_certificate_trust_async(&chain[1..], &chain[0], None)
+                .await,
+            Err(CertificateTrustError::CertificateNotTrusted)
+        );
+    }
+
+    #[c2pa_test_async]
+    async fn malformed_chain_and_leaf_fail_before_trust_can_be_granted() {
+        let policy = CertificateTrustPolicy::default();
+        let chain = test_cert_chain(SigningAlg::Ed25519);
+        for (intermediates, leaf) in [
+            (chain[1..].to_vec(), vec![0]),
+            (vec![vec![0]], chain[0].clone()),
+        ] {
+            assert!(policy
+                .check_certificate_trust(&intermediates, &leaf, None)
+                .is_err());
+            assert!(policy
+                .check_certificate_trust_async(&intermediates, &leaf, None)
+                .await
+                .is_err());
+        }
     }
 
     #[test]
@@ -815,6 +922,76 @@ mod tests {
         assert_eq!(
             ctp.has_allowed_eku(&ocsp_signing_eku()).unwrap(),
             OCSP_SIGNING_OID
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    fn c2pa_claim_signing_eku_follows_defaults_and_configuration() {
+        let ctp = CertificateTrustPolicy::default();
+        assert_eq!(
+            ctp.has_allowed_eku(&c2pa_claim_signing_eku()).unwrap(),
+            super::C2PA_CLAIM_SIGNING_OID
+        );
+
+        let mut ctp = CertificateTrustPolicy::new();
+        assert!(ctp.has_allowed_eku(&c2pa_claim_signing_eku()).is_none());
+        ctp.add_valid_ekus(b"");
+        assert!(ctp.has_allowed_eku(&c2pa_claim_signing_eku()).is_none());
+        ctp.add_valid_ekus(b"1.3.6.1.5.5.7.3.36");
+        assert!(ctp.has_allowed_eku(&c2pa_claim_signing_eku()).is_none());
+        ctp.add_valid_ekus(b"1.3.6.1.4.1.62558.2.1");
+        assert_eq!(
+            ctp.has_allowed_eku(&c2pa_claim_signing_eku()).unwrap(),
+            super::C2PA_CLAIM_SIGNING_OID
+        );
+
+        ctp.clear_ekus();
+        assert!(ctp.has_allowed_eku(&c2pa_claim_signing_eku()).is_none());
+        ctp.add_default_valid_ekus();
+        assert!(ctp.has_allowed_eku(&c2pa_claim_signing_eku()).is_some());
+        ctp.clear();
+        assert!(ctp.has_allowed_eku(&c2pa_claim_signing_eku()).is_none());
+    }
+
+    #[test]
+    fn configured_ekus_accept_any_matching_claim_signer_purpose() {
+        let mut eku = email_eku();
+        eku.other = c2pa_claim_signing_eku().other;
+        let mut ctp = CertificateTrustPolicy::new();
+        ctp.add_valid_ekus(b"1.3.6.1.5.5.7.3.36");
+        assert!(ctp.has_allowed_eku(&eku).is_none());
+        ctp.add_valid_ekus(b"1.3.6.1.4.1.62558.2.1");
+        assert_eq!(
+            ctp.has_allowed_eku(&eku).unwrap(),
+            super::C2PA_CLAIM_SIGNING_OID
+        );
+
+        eku.other.extend(document_signing_eku().other);
+        ctp.clear_ekus();
+        ctp.add_valid_ekus(b"1.3.6.1.5.5.7.3.36");
+        assert_eq!(ctp.has_allowed_eku(&eku).unwrap(), DOCUMENT_SIGNING_OID);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    fn configured_eku_list_controls_email_protection() {
+        // A configured list without id-kp-emailProtection excludes it.
+        let mut ctp = CertificateTrustPolicy::new();
+        ctp.add_valid_ekus(b"1.3.6.1.4.1.62558.2.1");
+        assert!(ctp.has_allowed_eku(&email_eku()).is_none());
+
+        // A configured list that includes it allows it.
+        ctp.add_valid_ekus(b"1.3.6.1.5.5.7.3.4");
+        assert_eq!(
+            ctp.has_allowed_eku(&email_eku()).unwrap(),
+            EMAIL_PROTECTION_OID
         );
     }
 
@@ -913,6 +1090,19 @@ mod tests {
             time_stamping: false,
             ocsp_signing: false,
             other: vec![DOCUMENT_SIGNING_OID.clone()],
+        }
+    }
+
+    fn c2pa_claim_signing_eku() -> ExtendedKeyUsage<'static> {
+        ExtendedKeyUsage {
+            any: false,
+            server_auth: false,
+            client_auth: false,
+            code_signing: false,
+            email_protection: false,
+            time_stamping: false,
+            ocsp_signing: false,
+            other: vec![super::C2PA_CLAIM_SIGNING_OID.clone()],
         }
     }
 

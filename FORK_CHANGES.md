@@ -4,14 +4,17 @@ This document lists all changes made in this fork compared to upstream
 [contentauth/c2pa-rs](https://github.com/contentauth/c2pa-rs), and the reason
 for each.
 
-**Upstream base:** tag `c2pa-v0.91.11` (2026-11-04), commit
-`7bb32d67b984af5cff064ead2a3a538e696ef70d` on the maintained stable release
-line. Its binary release is marked pre-release under upstream's pre-1.0
-library-release convention. The old 0.90.19 line and this stable line diverged;
-the forward merge preserves the selected release's Claim/Store module layout
-and upstream security fixes, with only the project additions described below.
-Raw signing implementations now come from upstream `c2pa_raw_crypto` 0.3;
-there is no private certificate-validation backport.
+**Upstream base:** tag `c2pa-v0.92.10` (2026-12-22), commit
+`a8df737e34b1f0dd7ff7d2ef1304ca873a05e239` on the maintained `stable` release
+line (157 commits ahead of `c2pa-v0.91.11` `7bb32d67b984af5cff064ead2a3a538e696ef70d`).
+Its binary release is marked pre-release under upstream's pre-1.0
+library-release convention. The `0.91` and `0.92` release lines diverged;
+the forward merge preserves `c2pa-v0.92.10`'s Claim/Store/crypto module layout,
+`ed25519-dalek` 3.0 (`RUSTSEC-2026-0620`), SSRF/OCSP/trust/CAWG/`#2895` `x5chain`
+hardening, `#2517` `BmffHash` Merkle helpers, and `#3121` BMFF padding fixes,
+with only the project additions described below. Raw signing implementations come
+from upstream `c2pa_raw_crypto` 0.3; there is no private certificate-validation
+backport.
 
 ---
 
@@ -26,7 +29,7 @@ Reader projection and selected-binding accessor are reused. Callers bound bytes
 before parsing, as for the paired API.
 
 **Why:** A store-only inspection must not hash its own JUMBF as if it were media
-and then discard the resulting failures. Upstream 0.91.11 exposes this combination
+and then discard the resulting failures. Upstream 0.92.10 exposes this combination
 only internally. Remove this wrapper when an equivalent upstream Reader API
 preserves the same store verification and unperformed binding distinction.
 Embedded input continues to use native `with_stream`; paired stores continue to
@@ -56,7 +59,7 @@ OpenSSL time type. The old raw-signature module is removed, as upstream requires
 **Why:** A remote capture signer must resolve exact public assertion bytes plus
 the actual SDK-selected JUMBF salt against a device-composed claim. The public
 dynamic-assertion callback supplies that salt while preserving normal SDK
-replacement/hash semantics. Upstream 0.91.0/main still keeps this hash helper
+replacement/hash semantics. Upstream 0.92.10 still keeps this hash helper
 private; upgrading alone does not provide the required API. Remove the wrapper
 when an upstream equivalent is public and preserves the same byte semantics.
 
@@ -78,7 +81,24 @@ inclusion proofs from pre-hashed leaves without reimplementing the algorithm.
 `sdk/src/assertions/bmff_hash.rs`, re-exported at crate root.
 
 **Why:** Single-read capture signing and backend attestation need the exact
-flat hash and Merkle roots the signer will embed.
+flat hash and Merkle roots the signer will embed. Upstream `#2517` in 0.92.x
+exposes `BmffHash::merkle_uuid_boxes`, `MerkleUuidBoxes`, and
+`BmffHash::add_merkle_maps_from_accumulator` (preserved untouched), but does not
+provide standalone `compute_bmff_flat_hash` or `compute_bmff_mdat_merkle_roots`
+convenience helpers.
+
+---
+
+## Expose BMFF video track reader
+
+**Where:** `sdk/src/asset_handlers/bmff_io.rs` (`read_bmff_video_track`,
+`BmffVideoTrack`), re-exported at crate root.
+
+**What:** Exposes bounded ISO BMFF video-track structural inspection over the
+existing BMFF box/sample-table reader.
+
+**Why:** Source-leaf comparison in `frontend/inreality_ruleset` inspects exact
+BMFF video track sample tables without duplicating a parallel MP4 parser.
 
 ---
 
@@ -132,60 +152,73 @@ manifest-lane integration is implied by this isolated change.
 
 ---
 
-## Builder: dynamic assertion finalization in sign_embeddable
-
-**What:** Capture dynamic assertions once in `sign_embeddable`, reserve their
-slots, and pass that same list to a crate-private Store signing delegate.
-The maintained Store writer remains the sole content finalizer.
-
-**Why:** A getter may consume its list, while maintained CAWG signers return
-shared or fresh assertions on each call. Re-fetching loses the former;
-pre-finalizing and invoking the Store writer signs the latter twice.
-The captured-list handoff avoids duplicate key/KMS operations without changing
-the normal Store entry or certificate policy.
-
----
-
 ## Store: BMFF flat hash after embed with pre-injected leaves
 
-**Where:** `sdk/src/store/store_io.rs`; the old monolithic `store.rs` is removed.
+**Where:** `sdk/src/store/store_io.rs`.
 
 **What:** Always recompute BMFF flat hash post-embed when a BmffHash assertion
-is present (removed `needs_hash` gate). Dynamic finalization visibility lives in
-the selected `store/store_core.rs` module.
+is present (removed `needs_hash` gate).
 
 **Why:** Pre-populated Merkle leaves from `set_bmff_mdat_hashes` must get
 post-embed binding verification.
 
 ---
 
-## Ingredient: synchronous from_memory
+## Ingredient: public `with_stream`
 
-**What:** Restored deprecated `Ingredient::from_memory` sync wrapper.
+**Where:** `sdk/src/ingredient.rs`.
 
-**Why:** Backend signing (`SealSigner`, rendition paths) builds ingredients
-from manifest store bytes synchronously; upstream removed the sync API.
+**What:** `Ingredient::with_stream` is exposed publicly with explicit `&Context`,
+preserving caller-supplied `instance_id` and verifying attached `manifest_data`
+against the supplied stream. Operational/resource errors (`InsufficientMemory`,
+`OperationCancelled`, `IoError`) are always propagated rather than swallowed by
+`builder.ignore_ingredient_errors = true`. Deprecated `Ingredient::from_memory`
+was dropped now that all callers pass an explicit `&Context` to `with_stream`.
+
+**Why:** Explicit-context ingredient import preserves caller trust, offline,
+thumbnail, and resource-limit settings across capture, editor, provenance, and
+server signing paths.
 
 ---
 
 ## Superseded local changes
 
-- The ZIP dependency pin and entry-name compatibility workaround are replaced by
-  upstream's ZIP 9.3-compatible dependency and implementation. Resolved compatible
-  dependency versions remain in each consumer lock.
+- **COSE `x5chain` unprotected label `33` (`#2895`, 0.92.0, with retained cross-bucket guard):**
+  Upstream `#2895` rewrote `cert_chain_from_sign1` in `sdk/src/crypto/cose/sign1.rs`
+  to locate both integer label `33` and text `"x5chain"` in protected and
+  unprotected headers, prefer integer `33` per C2PA 2.5 §13.5, reject same-label
+  duplicates across headers (even when malformed), and reject non-bytes array
+  entries. Our local `get_unprotected_header_certs` patch is dropped, while we
+  retain a cross-bucket guard in `cert_chain_from_sign1` rejecting any `x5chain`
+  parameter (integer `33` or text `"x5chain"`) present in both protected and
+  unprotected headers so an unsigned `unprotected[33]` can never override a
+  signed `protected["x5chain"]` (nor vice versa). `parse_cose_sign1_original`
+  also remains local in `sign1.rs`.
+- **Builder `sign_embeddable` dynamic assertion finalization (0.92.0):**
+  Upstream 0.92.0 removed the duplicate `signer.dynamic_assertions()` call from
+  `Builder::sign_embeddable` and delegates directly to `Store::sign_manifest`,
+  which captures `dynamic_assertions()` once, reserves placeholders, and writes
+  real content in place. Our local `Builder::sign_embeddable` patch and
+  `Store::sign_manifest_with_dynamic_assertions` delegate are dropped; our
+  consume-once and CAWG regression tests are retained in `sdk/src/builder.rs` to
+  prove the invariant continues to hold.
+- The ZIP dependency pin and entry-name compatibility workaround were replaced by
+  upstream's ZIP 9.x dependency and implementation (9.6.1 in 0.92.10).
 - BMFF integer-overflow / underflow hardening and ingredient label collisions
-  were already absorbed upstream. The selected release's later BMFF proof-order
-  and payload-pairing hardening is preserved.
+  were already absorbed upstream; 0.92.x adds `#2517` Merkle UUID box helpers
+  and `#3121` `free`/`skip` padding exclusion fixes, both preserved untouched.
 - The old Claim, Store and raw-signature module files stay deleted. Required
   project behavior is carried into the selected module locations rather than
   restoring obsolete upstream implementations.
-- The Android `i686` time-type adaptation remains local at its new path above.
+- The Android `i686` time-type adaptation remains local at
+  `sdk/src/crypto/cose/certificate_trust/openssl.rs`.
 
 ---
 
 ## Resource length preflight without lazy allocation
 
-**Where:** `sdk/src/resource_store.rs`, `manifest.rs`, `ingredient.rs`.
+**Where:** `sdk/src/resource_store.rs`, `manifest.rs`, `ingredient.rs`,
+`reader.rs` (`ResourceStore::resource_len`, `Reader::resource_reference_len`).
 
 **What:** `ResourceStore::resource_len` inspects resident bytes, confined file
 metadata, or borrowed lazy assertion/databox slices without copying payloads.
@@ -271,31 +304,40 @@ alongside a fingerprint of the SDK's normalized reconstruction. Serialization
 and manifest/signature box hashing reuse those original bytes only while the
 fingerprint still matches; a changed claim or signature takes the normal SDK
 path. Importing a governing ingredient retains earlier inactive manifests in
-their original byte order. The optional aggregate decoded-store cap counts
-all manifest output, including inactive compressed boxes and trailing decoded
-bytes, before materializing claims. The default remains unbounded at the
+their original byte order. The optional aggregate decoded-store cap
+(`Core::max_decompressed_store_size_in_mb` and scoped synchronous helper
+`settings::with_decompressed_store_limit`, implemented via a dedicated
+thread-local cell that clamps nested scopes fail-closed (`min`) and combines
+fail-closed with `Context` in `Store::from_jumbf_with_context` after 0.92.0
+removed thread-local `Settings`)
+counts all manifest output, including inactive compressed boxes and trailing
+decoded bytes, before materializing claims. The default remains unbounded at the
 aggregate level, with the existing per-manifest limit unchanged.
 
 **Why:** LinkedIn preparation must preserve signed prior history and media bytes
 without accepting a stale raw cache after mutation. The opt-in aggregate cap
-bounds imported credential decoding before an oversized store allocates memory.
-The maintained 0.91.11 module layout and its separate manifest/TSA trust policy
-remain in force. Focused tests live in `sdk/src/store/linkedin_test.rs` and
-`src/settings/mod.rs`.
+bounds imported credential decoding before an oversized store allocates memory,
+including through `jumbf_io::save_jumbf_to_stream` / `BmffIO` where no `&Context`
+is threaded by upstream. The maintained 0.92.10 module layout and its separate
+manifest/TSA trust policy remain in force. Focused tests live in
+`sdk/src/store/linkedin_test.rs` and `sdk/src/settings/mod.rs`.
 
 ---
 
 ## Remaining upstream issuer-purpose limitation
 
-The integrated Rust-native path rejects non-CA delegation, enforces presented
-issuer CA/keyCertSign/path-length constraints and checks intermediate validity.
-Explicit manifest/TSA trust lists also remain separate. These protections do
-not enforce a presented issuing CA's declared EKU purpose, or the declared
-purpose of an issuing anchor omitted from the presented chain. Integration
-regressions retain the expected rejections for media-only CAs authorizing
-timestamps and timestamp-only CAs authorizing capture. Those cases remain open;
-the version upgrade is not their closure, and no local PKIX replacement or
-exceptional certificate patch is included.
+The integrated Rust-native path in 0.92.10 rejects non-CA delegation, enforces
+presented issuer CA/keyCertSign/path-length constraints and checks intermediate
+validity. Explicit manifest/TSA trust lists also remain separate, and `#3091`
+scopes `allowed_list` to the matching trust kind. However, role-specific issuing
+CA EKU enforcement landed on upstream `0.93.0-dev` (`#3040`), not `0.92.x`:
+0.92.10 still does not enforce a presented issuing CA's declared EKU purpose, or
+the declared purpose of an issuing anchor omitted from the presented chain.
+Integration regressions in `packages/inreality-provenance` (`t2254`) retain the
+expected rejections for media-only CAs authorizing timestamps and timestamp-only
+CAs authorizing capture. Those cases remain open; the 0.92.10 upgrade is not
+their closure, and no local PKIX replacement or exceptional certificate patch is
+included.
 
 ## Additive Builder databox resources
 
@@ -361,11 +403,11 @@ source. Store parsing additionally rejects repeated manifest labels and multiple
 signature payloads before they can silently collapse to one selected identity.
 `parse_cose_sign1_original` uses the existing coset decoder without replacing the
 attached payload; the normal verification parser retains its tagged detached
-verification behavior. Certificate extraction reuses `cert_chain_from_sign1`; its legacy unprotected
-header fallback now recognizes registered integer label 33 as well as text
-`x5chain`, matching its protected-header handling and the replaced host inputs.
-Chains declared in both headers remain refused. This restores credential
-candidate compatibility, without treating an unprotected chain as authority.
+verification behavior. Certificate extraction builds on upstream `#2895`'s `cert_chain_from_sign1`
+(recognizing integer label 33 and text `"x5chain"`, preferring integer 33 within
+a header, and rejecting malformed entries) with a retained cross-bucket guard
+that rejects `x5chain` present in both protected and unprotected headers
+(including `protected["x5chain"]` + `unprotected[33]`).
 
 **Why:** Backend issuance requires a hash of verbatim claim bytes, while
 credential lookup needs untrusted DER candidates. Display JSON and the
@@ -375,3 +417,54 @@ accessor. Remove these additive APIs when upstream exposes the same retained
 bytes and exact selection/ambiguity contract. Hosts retain complete-envelope,
 depth/resource and compressed-format admission policy. No expanded format,
 source authorization, trust or certificate-purpose qualification is implied.
+
+---
+
+## Reader: immutable raw manifest reading boundary
+
+**Where:** `sdk/src/reader/raw.rs`, `sdk/src/reader.rs`, `sdk/src/lib.rs`,
+`sdk/tests/raw_reader.rs`, `README.md`.
+
+**What:** `Reader::raw_manifest(label)` borrows original claim CBOR, original
+signature-box payload, complete raw assertion inventory (including unfamiliar
+CBOR/JSON/binary/UUID assertions), and a single SDK-normalized reference
+inventory without mutable Store/Claim exposure or validation changes.
+
+**Why:** `inreality-model`'s canonical reader requires lossless original claim
+and assertion payload inventory that upstream `Reader`'s compact JSON/Manifest
+projections omit or normalize away.
+
+---
+
+## Pure-Rust `flate2` backend for `zip` (deterministic deflate parity)
+
+**Where:** `sdk/Cargo.toml`.
+
+**What:** Switched `zip` from `"deflate-flate2-zlib-rs"` (upstream `#3164`) to
+`"deflate-flate2"` with `flate2` pinned explicitly to
+`default-features = false, features = ["miniz_oxide"]`, and removed the
+now-redundant `"dep:flate2"` from the `pdf` feature.
+
+**Why:** Cargo feature unification caused `zip`'s `"deflate-flate2-zlib-rs"` to
+enable `flate2/zlib-rs` workspace-wide, altering deterministic deflate byte
+streams in downstream `png`-using workspaces. Pinning `flate2/miniz_oxide`
+directly preserves full OPC `[Content_Types].xml` deflate decompression without
+introducing `zlib-rs` or depending on the `rust_backend` alias.
+
+---
+
+## Direct `serde_json::Value` serializer in `utils::json_b64::to_json_b64`
+
+**Where:** `sdk/src/utils/json_b64.rs`.
+
+**What:** Replaced `to_json_b64`'s intermediate `c2pa_cbor::value::to_value`
+round-trip with a direct `serde::Serializer` producing `serde_json::Value`,
+encoding `serialize_bytes` as `b64'<base64>'` while preserving full `0..=u64::MAX`
+integers. `from_json_b64` continues to reject `u64 > i64::MAX` without
+truncation.
+
+**Why:** Upstream `0.92.0` (`#2998`, tracked as `contentauth/c2pa-cbor#39`)
+caused `Reader::json()` / `Reader::json_checked()` to fail with
+`Encoding error: u64 value ... too large for i64` on manifests containing
+spec-valid UTF-8 JSON assertions with unsigned 64-bit integers above `i64::MAX`.
+Drop once upstream `contentauth/c2pa-cbor#39` lands.

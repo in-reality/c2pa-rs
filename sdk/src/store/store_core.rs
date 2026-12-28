@@ -12,6 +12,7 @@
 // each license.
 
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     io::Cursor,
     sync::Arc,
@@ -23,7 +24,7 @@ use crate::{
     assertion::{Assertion, AssertionBase, AssertionData, AssertionDecodeError},
     assertions::{
         labels::{self, CLAIM},
-        DataBox, Ingredient, Relationship, User, UserCbor,
+        BmffHash, DataBox, Ingredient, Relationship, User, UserCbor,
     },
     claim::{Claim, ClaimAssertion},
     context::{Context, ProgressPhase},
@@ -48,7 +49,7 @@ use crate::{
     },
     log_item,
     manifest_store_report::ManifestStoreReport,
-    settings::{get_thread_local_settings, TrustListKind, MAX_ASSERTIONS},
+    settings::{TrustListKind, MAX_ASSERTIONS},
     status_tracker::{ErrorBehavior, StatusTracker},
     store::{InvalidClaimError, StoreValidationInfo},
     utils::is_zero,
@@ -221,6 +222,9 @@ impl Store {
 
         // use the incoming trust settings
         store.ctp.clear();
+        if settings.trust.use_default_ekus {
+            store.ctp.add_default_valid_ekus();
+        }
 
         // Add all of the trust anchors
         if let Some(anchors) = &settings.trust.anchors {
@@ -251,8 +255,13 @@ impl Store {
                     anchor.trust_config.clone(),
                 );
 
-                if let Some(al) = &anchor.allowed_list {
-                    let _v = store.add_trust_allowed_list(al.as_bytes());
+                // The allowed list is the private credential store, limited by C2PA 2.5 13.4.3  to signer credentials.
+                // CAWG identities read cawg entries' allowed lists in the identity assertion handlers.
+                // OCSP responder checks read this same list, so cawg and tsa allowed lists no longer authorize responders.
+                if anchor.trust_kind == TrustListKind::Manifest {
+                    if let Some(al) = &anchor.allowed_list {
+                        let _v = store.add_trust_allowed_list(al.as_bytes());
+                    }
                 }
             }
         }
@@ -735,16 +744,15 @@ impl Store {
     fn get_assertion_from_jumbf_store(
         claim: &Claim,
         assertion_box: &JUMBFSuperBox,
-        label: &str,
         check_for_legacy_assertion: bool,
         validation_log: &mut StatusTracker,
     ) -> Result<ClaimAssertion> {
         let assertion_desc_box = assertion_box.desc_box();
 
-        let (raw_label, instance) = Claim::assertion_label_from_link(label);
-        let instance_label = Claim::label_with_instance(&raw_label, instance);
+        let label = assertion_desc_box.label();
+        let (raw_label, instance) = Claim::assertion_label_from_link(&label);
         let (assertion_hashed_uri, claim_assertion_type) = claim
-            .assertion_hashed_uri_from_label(&instance_label)
+            .assertion_hashed_uri_from_label(&label)
             .ok_or_else(|| {
                 log_item!(
                     label.to_owned(),
@@ -755,7 +763,7 @@ impl Store {
                 .failure_as_err(
                     validation_log,
                     Error::AssertionMissing {
-                        url: instance_label.to_string(),
+                        url: label.to_string(),
                     },
                 )
             })?;
@@ -792,7 +800,7 @@ impl Store {
                     )?;
                 }
 
-                let hash = Claim::calc_assertion_box_hash(label, &assertion, salt.clone(), &alg)?;
+                let hash = Claim::calc_assertion_box_hash(&label, &assertion, salt.clone(), &alg)?;
                 Ok(ClaimAssertion::new(
                     assertion,
                     instance,
@@ -812,7 +820,7 @@ impl Store {
                 let media_type = ef_box.media_type();
                 let assertion =
                     Assertion::from_data_binary(&raw_label, &media_type, data_box.data());
-                let hash = Claim::calc_assertion_box_hash(label, &assertion, salt.clone(), &alg)?;
+                let hash = Claim::calc_assertion_box_hash(&label, &assertion, salt.clone(), &alg)?;
                 Ok(ClaimAssertion::new(
                     assertion,
                     instance,
@@ -844,7 +852,7 @@ impl Store {
                     )?;
                 }
 
-                let hash = Claim::calc_assertion_box_hash(label, &assertion, salt.clone(), &alg)?;
+                let hash = Claim::calc_assertion_box_hash(&label, &assertion, salt.clone(), &alg)?;
                 Ok(ClaimAssertion::new(
                     assertion,
                     instance,
@@ -865,8 +873,7 @@ impl Store {
                 if uuid_str == C2PA_REDACTION_UUID {
                     let data = uuid_box.data();
                     if !is_zero(data) {
-                        let assertion_absolute_uri =
-                            to_assertion_uri(claim.label(), &instance_label);
+                        let assertion_absolute_uri = to_assertion_uri(claim.label(), &label);
                         log_item!(
                             assertion_absolute_uri,
                             "redacted assertion data must be zeros or empty",
@@ -882,7 +889,7 @@ impl Store {
                     }
                 }
 
-                let hash = Claim::calc_assertion_box_hash(label, &assertion, salt.clone(), &alg)?;
+                let hash = Claim::calc_assertion_box_hash(&label, &assertion, salt.clone(), &alg)?;
                 Ok(ClaimAssertion::new(
                     assertion,
                     instance,
@@ -1137,26 +1144,6 @@ impl Store {
     }
 
     #[inline]
-    pub fn from_jumbf(buffer: &[u8], validation_log: &mut StatusTracker) -> Result<Store> {
-        // Legacy path: no Context available; read thread-local settings for backward compatibility.
-        let max_manifest_size = get_thread_local_settings()
-            .core
-            .max_decompressed_manifest_size_in_mb
-            .saturating_mul(1024 * 1024);
-        let max_store_size = get_thread_local_settings()
-            .core
-            .max_decompressed_store_size_in_mb
-            .map(|mb| mb.saturating_mul(1024 * 1024));
-        Self::from_jumbf_impl(
-            Store::new(),
-            buffer,
-            validation_log,
-            max_manifest_size,
-            max_store_size,
-        )
-    }
-
-    #[inline]
     pub fn from_jumbf_with_context(
         buffer: &[u8],
         validation_log: &mut StatusTracker,
@@ -1167,16 +1154,20 @@ impl Store {
             .core
             .max_decompressed_manifest_size_in_mb
             .saturating_mul(1024 * 1024);
+        let max_store_size = match (
+            context.settings().core.max_decompressed_store_size_in_mb,
+            crate::settings::scoped_decompressed_store_limit_mb(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+        .map(|mb| mb.saturating_mul(1024 * 1024));
         Self::from_jumbf_impl(
             Store::from_context(context),
             buffer,
             validation_log,
             max_manifest_size,
-            context
-                .settings()
-                .core
-                .max_decompressed_store_size_in_mb
-                .map(|mb| mb.saturating_mul(1024 * 1024)),
+            max_store_size,
         )
     }
 
@@ -1525,14 +1516,11 @@ impl Store {
                 let assertion_box = assertion_store_box
                     .data_box_as_superbox(idx)
                     .ok_or(Error::JumbfBoxNotFound)?;
-                let assertion_desc_box = assertion_box.desc_box();
 
                 // Add assertions to claim after validation
-                let label = assertion_desc_box.label();
                 match Store::get_assertion_from_jumbf_store(
                     &claim,
                     assertion_box,
-                    &label,
                     check_for_legacy_assertion,
                     validation_log,
                 ) {
@@ -1680,55 +1668,66 @@ impl Store {
     /// Signs an already hashed manifest with dynamic assertion support.
     ///
     /// # Arguments
-    /// * `signer` - The signer to use.
-    /// * `context` - The active context with settings.
+    /// * `context` - The active context with signer and settings.
+    /// * `target_len` - When `Some`, the returned bytes are zero-padded up to
+    ///   this length if the signed jumbf comes out smaller (e.g. because a
+    ///   placeholder over-reserved space for exclusions/assertions that ended
+    ///   up smaller once filled with real content). Pass the length of a
+    ///   previously-embedded placeholder so the composed result is
+    ///   byte-for-byte the same size and can be patched in place. The JUMBF
+    ///   parser honours its own internal length field and ignores trailing
+    ///   padding bytes.
     /// # Returns
     /// * The signed manifest bytes.
     /// # Errors
     /// * Returns an [`Error`] if the placeholder cannot be signed.
-    pub fn sign_manifest(&mut self, signer: &dyn Signer, context: &Context) -> Result<Vec<u8>> {
-        self.sign_manifest_with_dynamic_assertions(signer, context, None)
-    }
-
-    // Preserve lazy normal fetching after the binding check. Builder supplies
-    // the exact list it reserved, including an empty list, for one finalization.
-    pub(crate) fn sign_manifest_with_dynamic_assertions(
+    /// * Returns [`Error::BadParam`] if `target_len` is `Some` and the signed
+    ///   jumbf is larger than the placeholder reserved, since the caller can no
+    ///   longer patch it into the pre-allocated space in place.
+    pub fn sign_manifest(
         &mut self,
-        signer: &dyn Signer,
         context: &Context,
-        captured: Option<Vec<Box<dyn DynamicAssertion>>>,
+        target_len: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let settings = context.settings();
+        let signer = context.signer()?;
         let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
 
         // if user did not supply a hash
-        if pc.hash_assertions().is_empty() {
+        let hash_assertions = pc.hash_assertions();
+        if hash_assertions.is_empty() {
             return Err(Error::BadParam(
                 "Claim must have a valid hard binding assertion".to_string(),
             ));
         };
+
+        // BMFF mdat Merkle-leaf hashing intentionally grows the signed jumbf
+        // beyond `Builder::placeholder`'s reservation (leaf hashes aren't known
+        // until the real content is hashed), so the caller is responsible for
+        // over-reserving embedding space itself. That's safe for BMFF because
+        // the reserved space is a self-describing `free` box rather than a raw
+        // byte range: `inject_manifest_into_free_box` writes the real manifest
+        // and re-splits whatever's left into a smaller trailing `free` box, so
+        // later box offsets never shift as long as the manifest fits inside the
+        // caller's `free` box. We have no way to see that box's size from here,
+        // so exempt BmffHash bindings from the oversize check below and let
+        // that later patch step be the actual ceiling check; every other hard
+        // binding commits to an exact, reproducible size.
+        let is_bmff_binding = hash_assertions
+            .iter()
+            .any(|ca| ca.assertion().label_root() == BmffHash::LABEL);
+
+        context.check_progress(ProgressPhase::Signing, 1, 1)?;
 
         // Reserve placeholder slots for any dynamic assertions exposed by the
         // signer, then write their real content in place. This must reuse the
         // same `dynamic_assertions()` result across the whole operation –
         // draining it on an earlier call is what silently dropped identity
         // assertions in issue #2055.
-        let dynamic_assertions = captured.unwrap_or_else(|| signer.dynamic_assertions());
-        if !dynamic_assertions.is_empty() {
-            let missing: Vec<String> = dynamic_assertions
-                .iter()
-                .map(|da| da.label())
-                .filter(|label| pc.assertion_hashed_uri_from_label(label).is_none())
-                .collect();
+        let dynamic_assertions = signer.dynamic_assertions();
+        let sig = if !dynamic_assertions.is_empty() {
+            self.add_dynamic_assertion_placeholders(&dynamic_assertions)?;
 
-            if !missing.is_empty() {
-                return Err(Error::BadParam(format!(
-                    "no placeholder slots were reserved for dynamic assertions [{}]; \
-                     call add_dynamic_assertion_placeholders() before signing",
-                    missing.join(", ")
-                )));
-            }
-
+            let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
             let mut preliminary_claim = PartialClaim::default();
             for assertion in pc.assertions() {
                 preliminary_claim.add_assertion(assertion);
@@ -1736,38 +1735,43 @@ impl Store {
 
             self.write_dynamic_assertions(&dynamic_assertions, &mut preliminary_claim)?;
 
+            // Get pc again: write_dynamic_assertions replaced placeholder content
+            // with the real assertions and cleared cached claim data, so the
+            // claim must be re-fetched before signing.
             let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-            let sig = self.sign_claim(pc, signer, signer.reserve_size(), settings)?;
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
+        } else {
+            // No dynamic assertions - sign directly using the claim fetched above.
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
+        };
 
-            let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
-            pc.set_signature_val(sig);
-
-            let jumbf_bytes = self.to_jumbf_internal(signer.reserve_size())?;
-
-            if context.settings().verify.verify_after_sign {
-                self.verify_store_strict(None, context)?;
-            }
-
-            return Ok(jumbf_bytes);
-        }
-
-        context.check_progress(ProgressPhase::Signing, 1, 1)?;
-
-        let sig = self.sign_claim(pc, signer, signer.reserve_size(), settings)?;
         let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
         pc.set_signature_val(sig);
 
-        let jumbf_bytes = self.to_jumbf_internal(signer.reserve_size())?;
+        let mut jumbf_bytes = self.to_jumbf_internal(signer.reserve_size())?;
 
         if context.settings().verify.verify_after_sign {
             self.verify_store_strict(None, context)?;
         }
 
+        if let Some(len) = target_len {
+            match jumbf_bytes.len().cmp(&len) {
+                Ordering::Less => jumbf_bytes.resize(len, 0u8),
+                Ordering::Greater if !is_bmff_binding => {
+                    return Err(Error::BadParam(format!(
+                        "signed jumbf ({} bytes) exceeds placeholder-reserved size ({len} bytes)",
+                        jumbf_bytes.len()
+                    )))
+                }
+                _ => {}
+            }
+        }
+
         Ok(jumbf_bytes)
     }
 
-    /// Returns a finalized, signed manifest.  The client is required to have
-    /// included the necessary box hash assertion with the pregenerated hashes.
+    /// Returns a finalized, signed manifest with a precomputed box hash assertion.
+    #[allow(dead_code)]
     #[async_generic(async_signature(
         &mut self,
         signer: &dyn AsyncSigner,
@@ -1796,9 +1800,9 @@ impl Store {
 
         // sign contents
         let sig = if _sync {
-            self.sign_claim(pc, signer, signer.reserve_size(), context.settings())?
+            self.sign_claim(pc, signer, signer.reserve_size(), context)?
         } else {
-            self.sign_claim_async(pc, signer, signer.reserve_size(), context.settings())
+            self.sign_claim_async(pc, signer, signer.reserve_size(), context)
                 .await?
         };
 
