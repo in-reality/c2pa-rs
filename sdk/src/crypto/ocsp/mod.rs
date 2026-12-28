@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 use c2pa_raw_crypto::RawSignatureValidationError;
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rasn_ocsp::{BasicOcspResponse, CertId, CertStatus, OcspResponseStatus};
+use rasn_ocsp::{BasicOcspResponse, CertId, CertStatus, OcspResponseStatus, ResponderId};
 use rasn_pkix::{Certificate, CrlReason};
 use thiserror::Error;
 
@@ -33,12 +33,25 @@ pub struct OcspResponse {
     pub ocsp_der: Vec<u8>,
 
     /// Time when OCSP response should be re-checked.
+    ///
+    /// See the [chrono migration guide](crate#chrono-migration).
+    #[deprecated(
+        since = "0.92.3",
+        note = "This date field uses the unmaintained chrono crate. Migrate to time::OffsetDateTime in 0.93.0; the replacement is not available on stable yet. Will be changed or removed in 0.93.0 (scheduled for mid-January 2027)."
+    )]
     pub next_update: DateTime<Utc>,
 
     /// Time when certificate was revoked, if applicable.
+    ///
+    /// See the [chrono migration guide](crate#chrono-migration).
+    #[deprecated(
+        since = "0.92.3",
+        note = "This date field uses the unmaintained chrono crate. Migrate to time::OffsetDateTime in 0.93.0; the replacement is not available on stable yet. Will be changed or removed in 0.93.0 (scheduled for mid-January 2027)."
+    )]
     pub revoked_at: Option<DateTime<Utc>>,
 
-    /// OCSP certificate chain.
+    /// Authenticated responder certificate chain, including an issuing CA
+    /// resolved from the signing chain when it signs the response directly.
     pub ocsp_certs: Option<Vec<Vec<u8>>>,
 
     /// Associated certificate serial number
@@ -46,6 +59,7 @@ pub struct OcspResponse {
 }
 
 impl Default for OcspResponse {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             ocsp_der: Vec::new(),
@@ -69,6 +83,11 @@ impl OcspResponse {
     /// single response in the OCSP response whose `certId` does not identify
     /// that certificate is ignored, so a validly-signed response issued for an
     /// unrelated certificate cannot produce a status for the signer.
+    ///
+    /// The responder is selected by `ResponderID` and its response signature.
+    /// The issuing CA may sign without embedding its certificate (RFC 6960
+    /// section 4.2.2.2). Callers must still validate responder authorization and
+    /// certificate validity before accepting the response's status log.
     pub(crate) fn from_der_checked(
         der: &[u8],
         signing_cert_chain: &[Vec<u8>],
@@ -86,6 +105,7 @@ impl OcspResponse {
 
     /// As [`from_der_checked`](Self::from_der_checked), evaluated at the
     /// current time `now`.
+    #[allow(deprecated)]
     fn from_der_checked_at(
         der: &[u8],
         signing_cert_chain: &[Vec<u8>],
@@ -121,63 +141,86 @@ impl OcspResponse {
         let mut internal_validation_log = StatusTracker::default();
         let response_data = &basic_response.tbs_response_data;
 
-        // get OCSP cert chain if available
-        if let Some(ocsp_certs) = &basic_response.certs {
-            let mut cert_der_vec = Vec::new();
+        let Ok(sig_alg) =
+            bcder::Oid::from_str(&basic_response.signature_algorithm.algorithm.to_string())
+        else {
+            return Ok(output);
+        };
 
-            for ocsp_cert in ocsp_certs {
-                let cert_der =
-                    rasn::der::encode(ocsp_cert).map_err(|_e| OcspError::InvalidCertificate)?;
+        let Some(hash_alg) = hash_alg_for_sig_alg(&basic_response.signature_algorithm.algorithm)
+        else {
+            return Ok(output);
+        };
 
-                cert_der_vec.push(cert_der);
-            }
+        let sig_val = bcder::OctetString::new(bytes::Bytes::copy_from_slice(
+            basic_response.signature.as_raw_slice(),
+        ));
+        let Ok(tbs) = rasn::der::encode(response_data) else {
+            return Ok(output);
+        };
 
-            // make sure the certificate was correctly signed
+        let mut cert_der_vec = basic_response
+            .certs
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|cert| rasn::der::encode(cert).map_err(|_| OcspError::InvalidCertificate))
+            .collect::<Result<Vec<_>, _>>()?;
 
-            // alg used for signature
-            let Ok(sig_alg) =
-                bcder::Oid::from_str(&basic_response.signature_algorithm.algorithm.to_string())
-            else {
-                return Ok(output);
+        // Embedded certificates are unordered. Only a certificate identifying
+        // the responder and verifying the signature can become the path's leaf.
+        let responder_index = cert_der_vec.iter().position(|der| {
+            let Ok(cert) = rasn::der::decode::<Certificate>(der) else {
+                return false;
             };
 
-            let Some(hash_alg) =
-                hash_alg_for_sig_alg(&basic_response.signature_algorithm.algorithm)
-            else {
+            responder_id_matches(&response_data.responder_id, &cert)
+                && rasn::der::encode(&cert.tbs_certificate.subject_public_key_info).is_ok_and(
+                    |key| validate_ocsp_sig(&sig_alg, &hash_alg, &sig_val, &tbs, &key).is_ok(),
+                )
+        });
+
+        if let Some(index) = responder_index {
+            let responder = cert_der_vec.remove(index);
+            cert_der_vec.insert(0, responder);
+        } else {
+            // RFC 6960 section 4.2.2.2 permits the issuing CA to sign without
+            // embedding its certificate. x5chain is only candidate input:
+            // authenticate issuance as well as the responder ID and signature.
+            let Some(issuer_der) = signing_cert_chain.get(1) else {
                 return Ok(output);
             };
+            let issuer = rasn::der::decode::<Certificate>(issuer_der)
+                .map_err(|_| OcspError::InvalidCertificate)?;
 
-            // grab signature value.
-            let sig_val = bcder::OctetString::new(bytes::Bytes::copy_from_slice(
-                basic_response.signature.as_raw_slice(),
-            ));
-
-            // grab the to be signed data
-            let Ok(tbs) = rasn::der::encode(&basic_response.tbs_response_data) else {
-                return Ok(output);
-            };
-
-            // grab the signing key from the first cert; reject if certs is empty
-            let Some(first_cert) = ocsp_certs.first() else {
-                return Ok(output);
-            };
-            let Ok(signing_key_der) =
-                rasn::der::encode(&first_cert.tbs_certificate.subject_public_key_info)
-            else {
-                return Ok(output);
-            };
-
-            // if not valid we will not add the cert to list to be checked for trust later
-            if validate_ocsp_sig(&sig_alg, &hash_alg, &sig_val, &tbs, &signing_key_der).is_ok() {
-                output.ocsp_certs = Some(cert_der_vec);
-            } else {
-                // signature failed so don't use
+            if !signing_cert_chain
+                .first()
+                .is_some_and(|leaf| certificate_issued_by(leaf, issuer_der))
+                || !responder_id_matches(&response_data.responder_id, &issuer)
+            {
                 return Ok(OcspResponse::default());
             }
-        } else {
-            // we cannot validate the OCSP response signature, so treat as unknown
+
+            let key = rasn::der::encode(&issuer.tbs_certificate.subject_public_key_info)
+                .map_err(|_| OcspError::InvalidCertificate)?;
+            if validate_ocsp_sig(&sig_alg, &hash_alg, &sig_val, &tbs, &key).is_err() {
+                return Ok(OcspResponse::default());
+            }
+
+            cert_der_vec = signing_cert_chain[1..].to_vec();
+        }
+
+        // The embedded issuer case must obey the same issuance checks as the
+        // certificate-less case; neither CertID hashes nor names prove issuance.
+        if signing_cert_chain.get(1) == cert_der_vec.first()
+            && !signing_cert_chain
+                .first()
+                .is_some_and(|leaf| certificate_issued_by(leaf, &cert_der_vec[0]))
+        {
             return Ok(OcspResponse::default());
         }
+
+        output.ocsp_certs = Some(cert_der_vec);
 
         for single_response in &response_data.responses {
             // RFC 6960 §4.1.1/§4.2.1: only a single response whose `certId`
@@ -240,13 +283,9 @@ impl OcspResponse {
                     // used, but is not evidence that the certificate was revoked.
                     if in_range {
                         // As soon as we find one successful match, nothing else matters.
-                        log_item!(
-                            "OCSP_RESPONSE",
-                            "certificate not revoked",
-                            "check_ocsp_response"
-                        )
-                        .validation_status(validation_codes::SIGNING_CREDENTIAL_NOT_REVOKED)
-                        .success(validation_log);
+                        log_item!("", "certificate not revoked", "check_ocsp_response")
+                            .validation_status(validation_codes::SIGNING_CREDENTIAL_NOT_REVOKED)
+                            .success(validation_log);
 
                         return Ok(output);
                     }
@@ -281,7 +320,7 @@ impl OcspResponse {
 
                                 let msg = format!("certificate revoked at: {utc_with_offset}");
 
-                                log_item!("OCSP_RESPONSE", msg, "check_ocsp_response")
+                                log_item!("", msg, "check_ocsp_response")
                                     .validation_status(validation_codes::SIGNING_CREDENTIAL_REVOKED)
                                     .failure_no_throw(
                                         &mut internal_validation_log,
@@ -313,7 +352,7 @@ impl OcspResponse {
 
                             if !in_range {
                                 log_item!(
-                                    "OCSP_RESPONSE",
+                                    "",
                                     format!("certificate revoked at: {}", utc_with_offset),
                                     "check_ocsp_response"
                                 )
@@ -334,23 +373,19 @@ impl OcspResponse {
                             }
                         }
                     } else {
-                        log_item!(
-                            "OCSP_RESPONSE",
-                            "certificate revoked",
-                            "check_ocsp_response"
-                        )
-                        .validation_status(validation_codes::SIGNING_CREDENTIAL_REVOKED)
-                        .failure_no_throw(
-                            &mut internal_validation_log,
-                            OcspError::CertificateRevoked,
-                        );
+                        log_item!("", "certificate revoked", "check_ocsp_response")
+                            .validation_status(validation_codes::SIGNING_CREDENTIAL_REVOKED)
+                            .failure_no_throw(
+                                &mut internal_validation_log,
+                                OcspError::CertificateRevoked,
+                            );
                         output.revoked_at =
                             Some(DateTime::from_naive_utc_and_offset(revoked_at_native, Utc));
                     }
                 }
 
                 CertStatus::Unknown(_) => {
-                    log_item!("OCSP_RESPONSE", "unknown certStatus", "check_ocsp_response")
+                    log_item!("", "unknown certStatus", "check_ocsp_response")
                         .validation_status(validation_codes::SIGNING_CREDENTIAL_OCSP_UNKNOWN)
                         .informational(&mut internal_validation_log);
                 }
@@ -381,6 +416,103 @@ fn validate_ocsp_sig(
     } else {
         Err(RawSignatureValidationError::UnsupportedAlgorithm)
     }
+}
+
+fn responder_id_matches(id: &ResponderId, cert: &Certificate) -> bool {
+    match id {
+        ResponderId::ByName(name) => name == &cert.tbs_certificate.subject,
+        ResponderId::ByKey(hash) => {
+            hash.as_ref()
+                == crate::crypto::hash::sha1(
+                    cert.tbs_certificate
+                        .subject_public_key_info
+                        .subject_public_key
+                        .as_raw_slice(),
+                )
+        }
+    }
+}
+
+/// Checks direct issuance and CA authority, not path trust or validity times.
+pub(crate) fn certificate_issued_by(cert_der: &[u8], issuer_der: &[u8]) -> bool {
+    use x509_parser::{certificate::X509Certificate, prelude::FromDer};
+
+    let (Ok((_, cert)), Ok((_, issuer))) = (
+        X509Certificate::from_der(cert_der),
+        X509Certificate::from_der(issuer_der),
+    ) else {
+        return false;
+    };
+
+    if cert.issuer() != issuer.subject()
+        || cert.tbs_certificate.signature != cert.signature_algorithm
+        || !issuer
+            .basic_constraints()
+            .is_ok_and(|bc| bc.is_some_and(|bc| bc.value.ca))
+        || !issuer
+            .key_usage()
+            .is_ok_and(|ku| ku.is_none_or(|ku| ku.value.key_cert_sign()))
+    {
+        return false;
+    }
+
+    let Ok(cert_asn1) = rasn::der::decode::<Certificate>(cert_der) else {
+        return false;
+    };
+    let Ok(sig_alg) = bcder::Oid::from_str(&cert.signature_algorithm.algorithm.to_id_string())
+    else {
+        return false;
+    };
+
+    let hash_alg = if cert.signature_algorithm.algorithm.to_id_string() == "1.2.840.113549.1.1.10" {
+        use x509_parser::signature_algorithm::SignatureAlgorithm;
+
+        let Ok(SignatureAlgorithm::RSASSA_PSS(params)) =
+            SignatureAlgorithm::try_from(&cert.signature_algorithm)
+        else {
+            return false;
+        };
+        let hash_oid = params.hash_algorithm_oid().to_id_string();
+        let digest_len = match hash_oid.as_str() {
+            "2.16.840.1.101.3.4.2.1" => 32,
+            "2.16.840.1.101.3.4.2.2" => 48,
+            "2.16.840.1.101.3.4.2.3" => 64,
+            _ => return false,
+        };
+
+        let Ok(mgf) = params.mask_gen_algorithm() else {
+            return false;
+        };
+
+        if mgf.mgf.to_id_string() != "1.2.840.113549.1.1.8"
+            || mgf.hash.to_id_string() != hash_oid
+            || params.salt_length() != digest_len
+            || params.trailer_field() != 1
+        {
+            return false;
+        }
+
+        let Ok(hash_alg) = bcder::Oid::from_str(&hash_oid) else {
+            return false;
+        };
+
+        hash_alg
+    } else {
+        let Some(hash_alg) = hash_alg_for_sig_alg(&cert_asn1.signature_algorithm.algorithm) else {
+            return false;
+        };
+
+        hash_alg
+    };
+
+    validate_ocsp_sig(
+        &sig_alg,
+        &hash_alg,
+        &bcder::OctetString::new(bytes::Bytes::copy_from_slice(cert.signature_value.as_ref())),
+        cert.tbs_certificate.as_ref(),
+        issuer.public_key().raw,
+    )
+    .is_ok()
 }
 
 /// Returns `true` only if `cert_id` identifies the end-entity certificate
@@ -499,14 +631,19 @@ mod tests {
     #![allow(clippy::panic)]
     #![allow(clippy::unwrap_used)]
 
-    use chrono::{DateTime, TimeZone, Utc};
+    #[cfg(all(feature = "openssl", not(target_arch = "wasm32")))]
+    use chrono::DateTime;
+    use chrono::{TimeZone, Utc};
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use crate::{
         crypto::{
             internal::time,
-            ocsp::{test_responder::good_basic_response as basic_response, OcspResponse},
+            ocsp::{
+                test_responder::{encode_response, good_basic_response as basic_response},
+                OcspResponse,
+            },
         },
         status_tracker::{LogKind, StatusTracker},
         validation_status::{
@@ -532,6 +669,7 @@ mod tests {
         all(target_arch = "wasm32", not(target_os = "wasi")),
         wasm_bindgen_test
     )]
+    #[allow(deprecated)]
     fn good() {
         let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
 
@@ -557,6 +695,7 @@ mod tests {
         all(target_arch = "wasm32", not(target_os = "wasi")),
         wasm_bindgen_test
     )]
+    #[allow(deprecated)]
     fn revoked() {
         let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
 
@@ -581,6 +720,39 @@ mod tests {
         all(target_arch = "wasm32", not(target_os = "wasi")),
         wasm_bindgen_test
     )]
+    fn revoked_status_uses_current_uri() {
+        // OCSP status codes must identify the claim signature box (the
+        // tracker's current URI), not a placeholder label.
+        let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_revoked.der");
+        let signature_uri = "self#jumbf=/c2pa/urn:c2pa:test/c2pa.signature";
+
+        let mut validation_log = StatusTracker::default();
+        validation_log.push_current_uri(signature_uri);
+
+        let test_time = Utc.with_ymd_and_hms(2024, 2, 1, 8, 0, 0).unwrap();
+
+        OcspResponse::from_der_checked(
+            rsp_data,
+            &signing_cert_chain(),
+            Some(test_time),
+            &mut validation_log,
+        )
+        .unwrap();
+
+        let item = validation_log
+            .logged_items()
+            .iter()
+            .find(|item| item.validation_status.as_deref() == Some(SIGNING_CREDENTIAL_REVOKED))
+            .expect("SIGNING_CREDENTIAL_REVOKED log item");
+        assert_eq!(item.label, signature_uri);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(target_os = "wasi")),
+        wasm_bindgen_test
+    )]
+    #[allow(deprecated)]
     fn unknown() {
         let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_unknown.der");
 
@@ -666,6 +838,7 @@ mod tests {
         all(target_arch = "wasm32", not(target_os = "wasi")),
         wasm_bindgen_test
     )]
+    #[allow(deprecated)]
     fn response_from_the_future_is_ignored() {
         // response_good.der has thisUpdate 2025-03-07T14:53:24Z.
         let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
@@ -698,87 +871,12 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "openssl")]
-    #[test]
-    fn future_responses_are_ignored_regardless_of_certificate_status() {
-        use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
-        use rasn_ocsp::{CertStatus, RevokedInfo};
-        use rasn_pkix::CrlReason;
-
-        let this_update = Utc.with_ymd_and_hms(2025, 3, 7, 14, 53, 24).unwrap();
-        let revoked_at = Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
-        let signing_time = Utc.with_ymd_and_hms(2023, 2, 1, 8, 0, 0).unwrap();
-        let mut response: rasn_ocsp::OcspResponse = rasn::der::decode(include_bytes!(
-            "../../../tests/fixtures/crypto/ocsp/response_good.der"
-        ))
-        .unwrap();
-        let original: rasn_ocsp::BasicOcspResponse =
-            rasn::der::decode(&response.bytes.as_ref().unwrap().response).unwrap();
-        let certs = pem::parse_many(include_bytes!(
-            "../../../tests/fixtures/crypto/raw_signature/es256.pub"
-        ))
-        .unwrap();
-        let key = PKey::private_key_from_pem(include_bytes!(
-            "../../../tests/fixtures/crypto/raw_signature/es256.priv"
-        ))
-        .unwrap();
-
-        for status in [
-            CertStatus::Good,
-            CertStatus::Unknown(()),
-            CertStatus::Revoked(RevokedInfo {
-                revocation_time: revoked_at.fixed_offset(),
-                revocation_reason: None,
-            }),
-            CertStatus::Revoked(RevokedInfo {
-                revocation_time: revoked_at.fixed_offset(),
-                revocation_reason: Some(CrlReason::KeyCompromise),
-            }),
-            CertStatus::Revoked(RevokedInfo {
-                revocation_time: revoked_at.fixed_offset(),
-                revocation_reason: Some(CrlReason::RemoveFromCRL),
-            }),
-        ] {
-            let mut basic = original.clone();
-            basic.tbs_response_data.responses[0].this_update = this_update.fixed_offset();
-            basic.tbs_response_data.responses[0].cert_status = status;
-            basic.certs = Some(vec![rasn::der::decode(certs[0].contents()).unwrap()]);
-            basic.signature_algorithm.algorithm = rasn::types::ObjectIdentifier::new_unchecked(
-                vec![1, 2, 840, 10045, 4, 3, 2].into(),
-            );
-            basic.signature_algorithm.parameters = None;
-            // Re-sign the mutated response so it reaches status interpretation.
-            let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
-            signer
-                .update(&rasn::der::encode(&basic.tbs_response_data).unwrap())
-                .unwrap();
-            basic.signature = rasn::types::BitString::from_vec(signer.sign_to_vec().unwrap());
-            response.bytes.as_mut().unwrap().response = rasn::der::encode(&basic).unwrap().into();
-            let der = rasn::der::encode(&response).unwrap();
-
-            for signing_time in [None, Some(signing_time)] {
-                let mut log = StatusTracker::default();
-                let parsed = OcspResponse::from_der_checked_at(
-                    &der,
-                    &signing_cert_chain(),
-                    signing_time,
-                    this_update - chrono::Duration::seconds(1),
-                    &mut log,
-                )
-                .unwrap();
-                assert!(parsed.ocsp_certs.is_some());
-                assert!(log.logged_items().is_empty());
-                assert!(parsed.certificate_serial_num.is_empty());
-                assert!(parsed.revoked_at.is_none());
-            }
-        }
-    }
-
     #[test]
     #[cfg_attr(
         all(target_arch = "wasm32", not(target_os = "wasi")),
         wasm_bindgen_test
     )]
+    #[allow(deprecated)]
     fn validity() {
         let rsp_data = include_bytes!("../../../tests/fixtures/crypto/ocsp/response_good.der");
 
@@ -866,6 +964,554 @@ mod tests {
         assert!(!log.has_any_error());
     }
 
+    #[test]
+    #[allow(deprecated)]
+    fn uninterpretable_responses_preserve_der_without_asserting_status() {
+        let mut responses = vec![Vec::new(), vec![0xde, 0xad]];
+        let mut response: rasn_ocsp::OcspResponse = rasn::der::decode(include_bytes!(
+            "../../../tests/fixtures/crypto/ocsp/response_good.der"
+        ))
+        .unwrap();
+        response.status = rasn_ocsp::OcspResponseStatus::Unauthorized;
+        responses.push(rasn::der::encode(&response).unwrap());
+        response.status = rasn_ocsp::OcspResponseStatus::Successful;
+        response.bytes.as_mut().unwrap().response = vec![0xde, 0xad].into();
+        responses.push(rasn::der::encode(&response).unwrap());
+        response.bytes = None;
+        responses.push(rasn::der::encode(&response).unwrap());
+
+        let mut basic = basic_response();
+        basic.signature_algorithm.algorithm =
+            rasn::types::ObjectIdentifier::new_unchecked(vec![1, 2, 3, 4].into());
+        responses.push(encode_response(&basic));
+        for der in responses {
+            let mut log = StatusTracker::default();
+            let parsed =
+                OcspResponse::from_der_checked(&der, &signing_cert_chain(), None, &mut log)
+                    .unwrap();
+            assert_eq!(parsed.ocsp_der, der);
+            assert!(parsed.ocsp_certs.is_none());
+            assert!(parsed.revoked_at.is_none());
+            assert!(parsed.certificate_serial_num.is_empty());
+            assert!(log.logged_items().is_empty());
+        }
+    }
+
+    #[test]
+    fn unverifiable_signatures_discard_response_including_original_der() {
+        let mut no_certs = basic_response();
+        no_certs.certs = None;
+        let mut bad_signature = basic_response();
+        bad_signature.signature = rasn::types::BitString::from_vec(vec![0; 64]);
+        for basic in [no_certs, bad_signature] {
+            let mut log = StatusTracker::default();
+            let parsed = OcspResponse::from_der_checked(
+                &encode_response(&basic),
+                &signing_cert_chain(),
+                None,
+                &mut log,
+            )
+            .unwrap();
+            assert!(parsed.ocsp_der.is_empty());
+            assert!(parsed.ocsp_certs.is_none());
+            assert!(log.logged_items().is_empty());
+        }
+    }
+
+    #[test]
+    fn issuer_signed_response_without_certs_authenticates_both_responder_ids() {
+        use super::test_responder::IssuerResponder;
+
+        let responder = IssuerResponder::new();
+        let now = Utc.with_ymd_and_hms(2025, 3, 8, 0, 0, 0).unwrap();
+
+        for by_name in [false, true] {
+            for certs in [
+                None,
+                Some(vec![]),
+                Some(basic_response().certs.unwrap()),
+                Some(vec![rasn::der::decode(&responder.chain[1]).unwrap()]),
+            ] {
+                let mut basic = responder.basic_response(by_name);
+                basic.certs = certs;
+                let der = responder.sign(basic);
+                let mut log = StatusTracker::default();
+                let parsed =
+                    OcspResponse::from_der_checked_at(&der, &responder.chain, None, now, &mut log)
+                        .unwrap();
+
+                assert_eq!(parsed.ocsp_der, der);
+                assert_eq!(parsed.ocsp_certs.as_ref().unwrap()[0], responder.chain[1]);
+                assert!(!parsed.certificate_serial_num.is_empty());
+                assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+                assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+            }
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn issuer_response_rejects_signed_wrong_ids_and_cert_ids_and_bad_signature() {
+        use super::test_responder::IssuerResponder;
+
+        let responder = IssuerResponder::new();
+        let original = responder.basic_response(false);
+        let now = Utc.with_ymd_and_hms(2025, 3, 8, 0, 0, 0).unwrap();
+        let mut wrong_key_id = original.clone();
+        wrong_key_id.tbs_response_data.responder_id =
+            rasn_ocsp::ResponderId::ByKey(vec![0; 20].into());
+
+        let mut wrong_name_id = original.clone();
+        let leaf: rasn_pkix::Certificate = rasn::der::decode(&responder.chain[0]).unwrap();
+        wrong_name_id.tbs_response_data.responder_id =
+            rasn_ocsp::ResponderId::ByName(leaf.tbs_certificate.subject);
+
+        let mut variants = vec![wrong_key_id, wrong_name_id];
+
+        for field in 0..3 {
+            let mut basic = original.clone();
+            let id = &mut basic.tbs_response_data.responses[0].cert_id;
+            match field {
+                0 => id.serial_number = 0.into(),
+                1 => id.issuer_name_hash = vec![0; 20].into(),
+                _ => id.issuer_key_hash = vec![0; 20].into(),
+            }
+
+            variants.push(basic);
+        }
+
+        let mut ders: Vec<_> = variants.into_iter().map(|b| responder.sign(b)).collect();
+        let mut bad_signature = original;
+        bad_signature.signature = rasn::types::BitString::from_vec(vec![0; 64]);
+        ders.push(encode_response(&bad_signature));
+
+        for der in ders {
+            let mut log = StatusTracker::default();
+            let parsed =
+                OcspResponse::from_der_checked_at(&der, &responder.chain, None, now, &mut log)
+                    .unwrap();
+
+            assert!(parsed.certificate_serial_num.is_empty());
+            assert!(parsed.revoked_at.is_none());
+            assert!(log.logged_items().is_empty());
+        }
+    }
+
+    #[test]
+    fn issuer_candidate_must_actually_issue_leaf_and_be_a_ca() {
+        use super::test_responder::IssuerResponder;
+
+        let responder = IssuerResponder::new();
+        let der = responder.sign(responder.basic_response(false));
+        let now = Utc.with_ymd_and_hms(2025, 3, 8, 0, 0, 0).unwrap();
+
+        for variant in 0..6 {
+            let mut chain = responder.chain.clone();
+            match variant {
+                0 => chain.truncate(1),
+                1 => {
+                    let mut leaf: rasn_pkix::Certificate = rasn::der::decode(&chain[0]).unwrap();
+                    leaf.signature_value = rasn::types::BitString::from_vec(vec![0; 64]);
+                    chain[0] = rasn::der::encode(&leaf).unwrap();
+                }
+                2 => {
+                    let mut issuer: rasn_pkix::Certificate = rasn::der::decode(&chain[1]).unwrap();
+                    issuer.tbs_certificate.extensions = None;
+                    chain[1] = rasn::der::encode(&issuer).unwrap();
+                }
+                3 => chain[1] = signing_cert_chain()[1].clone(),
+                4 => {
+                    let mut issuer: rasn_pkix::Certificate = rasn::der::decode(&chain[1]).unwrap();
+                    issuer
+                        .tbs_certificate
+                        .extensions
+                        .as_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|ext| ext.extn_id.to_string() == "2.5.29.15")
+                        .unwrap()
+                        .extn_value = vec![0x03, 0x02, 0x07, 0x80].into();
+
+                    chain[1] = rasn::der::encode(&issuer).unwrap();
+                }
+                _ => {
+                    let leaf: rasn_pkix::Certificate = rasn::der::decode(&chain[0]).unwrap();
+                    let mut issuer: rasn_pkix::Certificate = rasn::der::decode(&chain[1]).unwrap();
+                    issuer.tbs_certificate.subject = leaf.tbs_certificate.subject;
+                    chain[1] = rasn::der::encode(&issuer).unwrap();
+                }
+            }
+
+            let mut log = StatusTracker::default();
+            let parsed =
+                OcspResponse::from_der_checked_at(&der, &chain, None, now, &mut log).unwrap();
+
+            assert!(parsed.ocsp_certs.is_none());
+            assert!(parsed.certificate_serial_num.is_empty());
+            assert!(log.logged_items().is_empty());
+        }
+    }
+
+    #[test]
+    fn issuance_authentication_preserves_rsa_pss_certificate_support() {
+        let chain = signing_cert_chain();
+        let mut leaf: rasn_pkix::Certificate = rasn::der::decode(&chain[0]).unwrap();
+        let mut issuer: rasn_pkix::Certificate = rasn::der::decode(&chain[1]).unwrap();
+        let rsa_cert = pem::parse_many(include_bytes!("../../../tests/fixtures/certs/ps256.pub"))
+            .unwrap()
+            .remove(0);
+
+        let rsa_cert: rasn_pkix::Certificate = rasn::der::decode(rsa_cert.contents()).unwrap();
+        issuer.tbs_certificate.subject_public_key_info =
+            rsa_cert.tbs_certificate.subject_public_key_info;
+
+        // SHA-256, MGF1(SHA-256), 32-byte salt, default trailer field.
+        let params = [
+            0x30, 0x34, 0xa0, 0x0f, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x01, 0x05, 0x00, 0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86, 0x48,
+            0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0xa2, 0x03, 0x02, 0x01, 0x20,
+        ];
+
+        let issuer = rasn::der::encode(&issuer).unwrap();
+
+        for (alg, hash_suffix, salt_len) in [
+            (c2pa_raw_crypto::SigningAlg::Ps256, 1, 32),
+            (c2pa_raw_crypto::SigningAlg::Ps384, 2, 48),
+            (c2pa_raw_crypto::SigningAlg::Ps512, 3, 64),
+        ] {
+            let mut params = params;
+            params[16] = hash_suffix;
+            params[46] = hash_suffix;
+            params[53] = salt_len;
+            leaf.signature_algorithm = rasn_pkix::AlgorithmIdentifier {
+                algorithm: rasn::types::ObjectIdentifier::new_unchecked(
+                    vec![1, 2, 840, 113549, 1, 1, 10].into(),
+                ),
+                parameters: Some(rasn::der::decode(&params).unwrap()),
+            };
+
+            leaf.tbs_certificate.signature = leaf.signature_algorithm.clone();
+            let signer = c2pa_raw_crypto::signer_from_private_key(
+                include_bytes!("../../../tests/fixtures/certs/ps256.pem"),
+                alg,
+            )
+            .unwrap();
+
+            leaf.signature_value = rasn::types::BitString::from_vec(
+                signer
+                    .sign(&rasn::der::encode(&leaf.tbs_certificate).unwrap())
+                    .unwrap(),
+            );
+
+            assert!(super::certificate_issued_by(
+                &rasn::der::encode(&leaf).unwrap(),
+                &issuer
+            ));
+
+            let mut wrong_salt = params;
+            wrong_salt[53] -= 1;
+            let mut wrong_mgf_hash = params;
+            wrong_mgf_hash[46] = if hash_suffix == 1 { 2 } else { 1 };
+            let mut unsupported_hash = params;
+            unsupported_hash[16] = 4;
+            let mut malformed_mgf = params.to_vec();
+            // Replace MGF1's nested digest AlgorithmIdentifier with NULL.
+            malformed_mgf.splice(34..49, [0x05, 0x00]);
+            malformed_mgf[1] -= 13;
+            malformed_mgf[20] -= 13;
+            malformed_mgf[22] -= 13;
+            let mut wrong_mgf = params;
+            wrong_mgf[33] = 9;
+            let mut wrong_trailer = params.to_vec();
+            wrong_trailer[1] += 5;
+            wrong_trailer.extend_from_slice(&[0xa3, 0x03, 0x02, 0x01, 0x02]);
+
+            for invalid_params in [
+                Some(rasn::der::decode(&wrong_salt).unwrap()),
+                Some(rasn::der::decode(&wrong_mgf_hash).unwrap()),
+                Some(rasn::der::decode(&unsupported_hash).unwrap()),
+                Some(rasn::der::decode(&malformed_mgf).unwrap()),
+                Some(rasn::der::decode(&wrong_mgf).unwrap()),
+                Some(rasn::der::decode(&wrong_trailer).unwrap()),
+                Some(rasn::der::decode(&[0x05, 0x00]).unwrap()),
+                None,
+            ] {
+                leaf.signature_algorithm.parameters = invalid_params;
+                leaf.tbs_certificate.signature = leaf.signature_algorithm.clone();
+                // A fresh signature isolates parameter validation from signature failure.
+                leaf.signature_value = rasn::types::BitString::from_vec(
+                    signer
+                        .sign(&rasn::der::encode(&leaf.tbs_certificate).unwrap())
+                        .unwrap(),
+                );
+
+                assert!(!super::certificate_issued_by(
+                    &rasn::der::encode(&leaf).unwrap(),
+                    &issuer
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn issuance_authentication_rejects_malformed_and_unsupported_certificates() {
+        let responder = super::test_responder::IssuerResponder::new();
+        let [leaf_der, issuer_der] = responder.chain.as_slice() else {
+            panic!("test chain must contain the leaf and its issuer");
+        };
+
+        assert!(!super::certificate_issued_by(&[0xde, 0xad], issuer_der));
+        assert!(!super::certificate_issued_by(leaf_der, &[0xde, 0xad]));
+
+        let leaf: rasn_pkix::Certificate = rasn::der::decode(leaf_der).unwrap();
+        let mut mismatched = leaf.clone();
+        mismatched.tbs_certificate.signature.algorithm =
+            rasn::types::ObjectIdentifier::new_unchecked(vec![1, 2, 3, 4].into());
+        assert!(!super::certificate_issued_by(
+            &rasn::der::encode(&mismatched).unwrap(),
+            issuer_der,
+        ));
+
+        let mut unsupported = leaf;
+        unsupported.signature_algorithm.algorithm =
+            rasn::types::ObjectIdentifier::new_unchecked(vec![1, 2, 3, 4].into());
+        unsupported.tbs_certificate.signature = unsupported.signature_algorithm.clone();
+        assert!(!super::certificate_issued_by(
+            &rasn::der::encode(&unsupported).unwrap(),
+            issuer_der,
+        ));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn issuer_response_preserves_stale_good_and_trusted_time_windows() {
+        use super::test_responder::IssuerResponder;
+
+        let responder = IssuerResponder::new();
+
+        for has_next_update in [false, true] {
+            let mut basic = responder.basic_response(false);
+            let start = basic.tbs_response_data.responses[0].this_update.to_utc();
+            let end = if has_next_update {
+                let end = start + chrono::Duration::hours(48);
+                basic.tbs_response_data.responses[0].next_update = Some(end.fixed_offset());
+                end
+            } else {
+                basic.tbs_response_data.responses[0].next_update = None;
+                basic.tbs_response_data.produced_at.to_utc() + chrono::Duration::hours(24)
+            };
+
+            let der = responder.sign(basic);
+
+            for (now, signing_time, accepted) in [
+                (start - chrono::Duration::seconds(1), Some(start), false),
+                (start, None, true),
+                (end, None, true),
+                (end + chrono::Duration::seconds(1), None, false),
+                (end + chrono::Duration::days(1), Some(start), true),
+                (end + chrono::Duration::days(1), Some(end), true),
+                (
+                    end + chrono::Duration::days(1),
+                    Some(start - chrono::Duration::seconds(1)),
+                    true,
+                ),
+                (
+                    end + chrono::Duration::days(1),
+                    Some(end + chrono::Duration::seconds(1)),
+                    false,
+                ),
+            ] {
+                let mut log = StatusTracker::default();
+                let parsed = OcspResponse::from_der_checked_at(
+                    &der,
+                    &responder.chain,
+                    signing_time,
+                    now,
+                    &mut log,
+                )
+                .unwrap();
+
+                assert_eq!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED), accepted);
+                assert!(!log.has_status(SIGNING_CREDENTIAL_REVOKED));
+                assert!(!log.has_any_error());
+                assert!(parsed.revoked_at.is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn issuer_signed_revoked_and_unknown_responses_preserve_status_codes() {
+        use super::test_responder::IssuerResponder;
+
+        let responder = IssuerResponder::new();
+        let outer: rasn_ocsp::OcspResponse = rasn::der::decode(include_bytes!(
+            "../../../tests/fixtures/crypto/ocsp/response_revoked.der"
+        ))
+        .unwrap();
+
+        let revoked: rasn_ocsp::BasicOcspResponse =
+            rasn::der::decode(&outer.bytes.unwrap().response).unwrap();
+
+        for (status, expected) in [
+            (
+                revoked.tbs_response_data.responses[0].cert_status.clone(),
+                SIGNING_CREDENTIAL_REVOKED,
+            ),
+            (
+                rasn_ocsp::CertStatus::Unknown(()),
+                SIGNING_CREDENTIAL_OCSP_UNKNOWN,
+            ),
+        ] {
+            let mut basic = responder.basic_response(false);
+            basic.tbs_response_data.responses[0].cert_status = status;
+            let mut log = StatusTracker::default();
+            let parsed = OcspResponse::from_der_checked_at(
+                &responder.sign(basic),
+                &responder.chain,
+                None,
+                Utc.with_ymd_and_hms(2025, 3, 8, 0, 0, 0).unwrap(),
+                &mut log,
+            )
+            .unwrap();
+
+            assert_eq!(
+                parsed.revoked_at.is_some(),
+                expected == SIGNING_CREDENTIAL_REVOKED
+            );
+
+            assert!(log.has_status(expected));
+            assert!(!log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+        }
+    }
+
+    #[test]
+    fn delegated_responder_is_selected_by_id_not_certificate_order() {
+        let mut basic = basic_response();
+        let responder = basic.certs.as_ref().unwrap()[0].clone();
+        basic
+            .certs
+            .as_mut()
+            .unwrap()
+            .insert(0, rasn::der::decode(&signing_cert_chain()[1]).unwrap());
+
+        let mut log = StatusTracker::default();
+        let parsed = OcspResponse::from_der_checked(
+            &encode_response(&basic),
+            &signing_cert_chain(),
+            Some(Utc.with_ymd_and_hms(2023, 2, 1, 8, 0, 0).unwrap()),
+            &mut log,
+        )
+        .unwrap();
+
+        assert_eq!(
+            parsed.ocsp_certs.unwrap()[0],
+            rasn::der::encode(&responder).unwrap()
+        );
+
+        assert!(log.has_status(SIGNING_CREDENTIAL_NOT_REVOKED));
+
+        basic.tbs_response_data.responder_id = rasn_ocsp::ResponderId::ByKey(vec![0; 20].into());
+        let mut log = StatusTracker::default();
+        let parsed = OcspResponse::from_der_checked(
+            &encode_response(&basic),
+            &signing_cert_chain(),
+            None,
+            &mut log,
+        )
+        .unwrap();
+
+        assert!(parsed.ocsp_certs.is_none());
+        assert!(log.logged_items().is_empty());
+    }
+
+    #[test]
+    fn cert_id_requires_serial_both_issuer_hashes_and_supported_algorithm() {
+        let chain = signing_cert_chain();
+        let original = basic_response().tbs_response_data.responses[0]
+            .cert_id
+            .clone();
+        assert!(super::cert_id_matches_signer(&original, &chain));
+        for invalid_chain in [
+            vec![],
+            chain[..1].to_vec(),
+            vec![vec![0], chain[1].clone()],
+            vec![chain[0].clone(), vec![0]],
+        ] {
+            assert!(!super::cert_id_matches_signer(&original, &invalid_chain));
+        }
+
+        let mut wrong_serial = original.clone();
+        wrong_serial.serial_number = 0.into();
+        let mut wrong_name = original.clone();
+        wrong_name.issuer_name_hash = vec![0; 20].into();
+        let mut wrong_key = original.clone();
+        wrong_key.issuer_key_hash = vec![0; 20].into();
+        let mut unsupported = original.clone();
+        unsupported.hash_algorithm.algorithm =
+            rasn::types::ObjectIdentifier::new_unchecked(vec![1, 2, 3, 4].into());
+        for invalid in [wrong_serial, wrong_name, wrong_key, unsupported] {
+            assert!(!super::cert_id_matches_signer(&invalid, &chain));
+        }
+
+        let issuer: rasn_pkix::Certificate = rasn::der::decode(&chain[1]).unwrap();
+        let mut sha256 = original;
+        sha256.hash_algorithm.algorithm = rasn::types::ObjectIdentifier::new_unchecked(
+            vec![2, 16, 840, 1, 101, 3, 4, 2, 1].into(),
+        );
+        sha256.issuer_name_hash = crate::crypto::hash::sha256(
+            &rasn::der::encode(&issuer.tbs_certificate.subject).unwrap(),
+        )
+        .into();
+        sha256.issuer_key_hash = crate::crypto::hash::sha256(
+            issuer
+                .tbs_certificate
+                .subject_public_key_info
+                .subject_public_key
+                .as_raw_slice(),
+        )
+        .into();
+        assert!(super::cert_id_matches_signer(&sha256, &chain));
+    }
+
+    #[test]
+    fn signature_algorithm_hash_mapping_and_unsupported_validator() {
+        for (signature, digest) in [
+            ("1.2.840.10045.4.3.2", "2.16.840.1.101.3.4.2.1"),
+            ("1.2.840.10045.4.3.3", "2.16.840.1.101.3.4.2.2"),
+            ("1.2.840.10045.4.3.4", "2.16.840.1.101.3.4.2.3"),
+            ("1.2.840.113549.1.1.11", "2.16.840.1.101.3.4.2.1"),
+            ("1.2.840.113549.1.1.12", "2.16.840.1.101.3.4.2.2"),
+            ("1.2.840.113549.1.1.13", "2.16.840.1.101.3.4.2.3"),
+            ("1.3.101.112", "2.16.840.1.101.3.4.2.3"),
+        ] {
+            let oid = rasn::types::ObjectIdentifier::new_unchecked(
+                signature
+                    .split('.')
+                    .map(|n| n.parse().unwrap())
+                    .collect::<Vec<u32>>()
+                    .into(),
+            );
+            assert_eq!(
+                super::hash_alg_for_sig_alg(&oid).unwrap().to_string(),
+                digest
+            );
+        }
+
+        let unsupported = "1.2.3.4".parse::<bcder::Oid>().unwrap();
+        assert_eq!(
+            super::validate_ocsp_sig(
+                &unsupported,
+                &unsupported,
+                &bcder::OctetString::new(bytes::Bytes::new()),
+                b"data",
+                b"key",
+            ),
+            Err(c2pa_raw_crypto::RawSignatureValidationError::UnsupportedAlgorithm)
+        );
+    }
+
     // Re-sign mutated response data so the tests exercise status interpretation,
     // rather than stopping at signature verification.
     #[cfg(feature = "openssl")]
@@ -875,6 +1521,7 @@ mod tests {
 
     #[cfg(feature = "openssl")]
     #[test]
+    #[allow(deprecated)]
     fn good_time_boundaries_and_missing_next_update() {
         let mut basic = basic_response();
         let this_update = basic.tbs_response_data.responses[0].this_update.to_utc();
@@ -933,11 +1580,9 @@ mod tests {
         }
 
         let mut future = basic_response();
-        let tomorrow = chrono::DateTime::from_timestamp(
-            (Utc::now() + chrono::Duration::days(1)).timestamp(),
-            0,
-        )
-        .unwrap();
+        let tomorrow =
+            DateTime::from_timestamp((Utc::now() + chrono::Duration::days(1)).timestamp(), 0)
+                .unwrap();
         future.tbs_response_data.responses[0].this_update = tomorrow.fixed_offset();
         future.tbs_response_data.responses[0].next_update =
             Some((tomorrow + chrono::Duration::days(1)).fixed_offset());
@@ -954,6 +1599,7 @@ mod tests {
 
     #[cfg(feature = "openssl")]
     #[test]
+    #[allow(deprecated)]
     fn good_response_current_time_requires_freshness() {
         let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
         for (this_update_hours, produced_at_hours, next_update_hours, accepted) in [
@@ -996,7 +1642,8 @@ mod tests {
 
     #[cfg(feature = "openssl")]
     #[test]
-    fn future_responses_are_ignored_with_or_without_signing_time() {
+    #[allow(deprecated)]
+    fn future_responses_are_ignored_regardless_of_certificate_status() {
         use rasn_ocsp::{CertStatus, RevokedInfo};
         use rasn_pkix::CrlReason;
 
@@ -1042,6 +1689,7 @@ mod tests {
 
     #[cfg(feature = "openssl")]
     #[test]
+    #[allow(deprecated)]
     fn revocation_reason_and_signing_time_matrix() {
         use rasn_ocsp::{CertStatus, RevokedInfo};
         use rasn_pkix::CrlReason;
@@ -1154,6 +1802,7 @@ mod tests {
 
     #[cfg(feature = "openssl")]
     #[test]
+    #[allow(deprecated)]
     fn later_good_response_keeps_earlier_revoked_at_but_discards_its_diagnostic() {
         let mut basic = basic_response();
         basic.tbs_response_data.produced_at =

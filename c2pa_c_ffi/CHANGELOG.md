@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.92.2](https://github.com/contentauth/c2pa-rs/compare/c2pa-c-ffi-v0.92.1...c2pa-c-ffi-v0.92.2)
+_16 November 2026_
+
+## [0.92.1](https://github.com/contentauth/c2pa-rs/compare/c2pa-c-ffi-v0.92.0...c2pa-c-ffi-v0.92.1)
+_13 November 2026_
+
+### Fixed
+
+* Apply a default timeout to SDK HTTP requests (CAI-14227) (backport #3063) ([#3082](https://github.com/contentauth/c2pa-rs/pull/3082))
+* Preserve C header output with Cargo 1.100 (backport #3079) ([#3081](https://github.com/contentauth/c2pa-rs/pull/3081))
+
+## [0.92.0](https://github.com/contentauth/c2pa-rs/compare/c2pa-c-ffi-v0.91.11...c2pa-c-ffi-v0.92.0)
+_11 November 2026_
+
+### Added
+
+* Staple OCSP responses for the signing certificate chain ([#2954](https://github.com/contentauth/c2pa-rs/pull/2954))
+* [**breaking**] Remove APIs that were marked deprecated in 0.91 ([#2751](https://github.com/contentauth/c2pa-rs/pull/2751))
+* Expose a dedicated (C FFI) API to set a label on the Builder ([#2781](https://github.com/contentauth/c2pa-rs/pull/2781))
+
+### Fixed
+
+* Pin Emscripten to the last-green Rust nightly ([#2987](https://github.com/contentauth/c2pa-rs/pull/2987))
+* *(c2pa_c_ffi)* Validate callback signature length ([#2758](https://github.com/contentauth/c2pa-rs/pull/2758))
+* Bump id3 to 1.17.2 to cap decompressed ID3v2 frame size ([#2699](https://github.com/contentauth/c2pa-rs/pull/2699))
+* Use scrambled opaque IDs instead of real addresses for c_ffi handles ([#2559](https://github.com/contentauth/c2pa-rs/pull/2559))
+
+### Other
+
+* Fix miri errors in `c2pa-c-ffi` tests ([#3013](https://github.com/contentauth/c2pa-rs/pull/3013))
+
 ## [0.91.8](https://github.com/contentauth/c2pa-rs/compare/c2pa-c-ffi-v0.91.7...c2pa-c-ffi-v0.91.8)
 _02 November 2026_
 
@@ -54,6 +85,9 @@ _21 September 2026_
 
 > [!NOTE]
 > This release also carries roughly 70 `#[deprecated]` items accumulated in the Rust SDK since the last breaking-changes train. Per our [deprecation policy](../docs/deprecation-policy.md), the next breaking-changes release — planned for mid-November 2026 — will delete every API still marked deprecated at that point.
+
+## [0.90.23](https://github.com/contentauth/c2pa-rs/compare/c2pa-c-ffi-v0.90.22...c2pa-c-ffi-v0.90.23)
+_10 November 2026_
 
 ## [0.90.16](https://github.com/contentauth/c2pa-rs/compare/c2pa-c-ffi-v0.90.15...c2pa-c-ffi-v0.90.16)
 _27 August 2026_

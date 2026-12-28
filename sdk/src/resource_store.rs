@@ -754,7 +754,8 @@ mod tests {
         let backing = Arc::new(backing);
         let mut manifest = crate::Manifest::new("test");
         manifest.set_store_resolver(backing.clone());
-        let mut ingredient = crate::Ingredient::new_v2("test", "image/jpeg");
+        let mut ingredient =
+            crate::Ingredient::from_json(r#"{"title":"test","format":"image/jpeg"}"#).unwrap();
         ingredient.set_store_resolver(backing);
         for resources in [manifest.resources(), ingredient.resources()] {
             assert!(resources.resources().is_empty());

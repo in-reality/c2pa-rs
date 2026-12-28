@@ -111,13 +111,16 @@ byteordered = "0.6.0"
 chrono = { version = "0.4.44", default-features = false, features = ["serde"] }
 c2pa_cbor = "0.78.0"
 c2pa_raw_crypto = { version = "0.3.0", default-features = false, features = ["serde"] }
-const-hex = "1.19"
 coset = "0.4.2"
 der = { version = "0.8.1", features = ["alloc", "std", "oid"] }
 extfmt = "0.2.0"
+# Keep flate2 on the pure-Rust miniz_oxide backend instead of zip's
+# deflate-flate2-zlib-rs feature so Cargo feature unification cannot alter
+# deterministic deflate streams in downstream workspaces.
+flate2 = { version = "1.1.10", default-features = false, features = ["miniz_oxide"] }
 getrandom = { version = "0.3.4", default-features = false, features = ["std"] }
 glob = "0.3.3"
-ed25519-dalek = { version = "2.2.0", features = [
+ed25519-dalek = { version = "3.0.0", features = [
     "alloc",
     "digest",
     "pem",
@@ -134,11 +137,10 @@ log = "0.4.30"
 lopdf = { version = "0.45.0", optional = true, default-features = false }
 lazy_static = "1.5.0"
 memchr = "2.8.1"
-nom = "7.1.3"
 non-empty-string = { version = "0.2.6", features = ["serde"] }
 nonempty-collections = { version = "1.3.0", features = ["serde"] }
 pem = "4.0.0"
-pkcs8 = "0.10.2"
+pkcs8 = "0.11.0"
 png_pong = "0.10.0"
 quick-xml = "0.41.0"
 rand = "0.10.2"
@@ -153,7 +155,6 @@ riff = "2.0.0"
 schemars = { version = "1.2.1", optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_bytes = "0.11.19"
-serde_derive = "1.0.228"
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
 serde_with = "3.20.0"
 serde-transcode = "1.1.1"
@@ -168,8 +169,10 @@ unicode-normalization = { version = "0.1", optional = true }
 uuid = { version = "1.23.2", features = ["serde", "v4"] }
 web-time = "1.1"
 x509-parser = "0.18.1"
-zeroize = { version = "1.8", features = ["zeroize_derive"] }
-zip = { version = "9.3.0", default-features = false }
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
+zip = { version = "9.6.1", default-features = false, features = [
+    "deflate-flate2",
+] }
 
 # lopdf's rayon needs real threads: native always has them, WASM only with atomics.
 [target.'cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))'.dependencies]
@@ -269,17 +272,9 @@ flate2 = "1.1.10"
 glob = "0.3.3"
 hex-literal = "1.1.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
-jumbf = "0.7.0"
 c2pa_macros = { path = "../macros" }
 mockall = "0.15.0"
 jsonschema = { version = "0.49.4", default-features = false }
-
-# `ed25519-dalek`'s `SigningKey::generate` requires an `rand_core` 0.6 RNG,
-# which is older than the `rand`/`rand_core` version used elsewhere in this
-# crate. The `getrandom` feature is required for `rand_core_06::OsRng`.
-rand_core_06 = { package = "rand_core", version = "0.6.4", features = [
-    "getrandom",
-] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "0.3.72"
@@ -288,13 +283,12 @@ wasm-bindgen-test = "0.3.72"
 rustls-pki-types = "1.12"
 httpmock = "0.8.3"
 tokio = { version = "1.52.3", features = ["full"] }
-criterion = { package = "codspeed-criterion-compat", version = "4.7.0" }
-dhat = "0.3.3"
+criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
 
 # WASM/WASI doesn't support default criterion features.
 # https://github.com/bheisler/criterion.rs/blob/4c19e913b84e6a7e4a8470cb0f766796886ed891/book/src/user_guide/wasi.md
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-criterion = { package = "codspeed-criterion-compat", version = "4.7.0", default-features = false }
+criterion = { package = "codspeed-criterion-compat", version = "6.0.0", default-features = false }
 
 [[bench]]
 name = "sign"
@@ -310,8 +304,4 @@ harness = false
 
 [[bench]]
 name = "settings"
-harness = false
-
-[[bench]]
-name = "settings_memory"
 harness = false

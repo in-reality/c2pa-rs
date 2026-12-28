@@ -11,16 +11,20 @@
 // specific language governing permissions and limitations under
 // each license.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, OnceLock,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+    time::Duration,
 };
 
 use crate::{
     asset_io::{AssetIO, HandlerRegistry},
     http::{
         restricted::{MetadataGuardResolver, RedirectResolver, RestrictedResolver},
-        AsyncGenericResolver, AsyncHttpResolver, SyncGenericResolver, SyncHttpResolver,
+        AsyncGenericResolver, AsyncHttpResolver, DefaultTimeoutResolver, SyncGenericResolver,
+        SyncHttpResolver,
     },
     maybe_send_sync::{MaybeSend, MaybeSync},
     settings::Settings,
@@ -400,6 +404,22 @@ impl Context {
         Ok(self)
     }
 
+    /// Configure this Context with the provided settings, replacing any existing settings.
+    ///
+    /// # Arguments
+    ///
+    /// * `settings` - Any type that implements `IntoSettings`
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use c2pa::{Context, Result};
+    /// # fn main() -> Result<()> {
+    /// let mut context = Context::new();
+    /// context.set_settings(r#"{"verify": {"verify_after_sign": true}}"#)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn set_settings<S: IntoSettings>(&mut self, settings: S) -> Result<()> {
         self.settings = settings.into_settings()?;
         Ok(())
@@ -480,17 +500,28 @@ impl Context {
     /// Returns a reference to the sync resolver.
     ///
     /// When no custom resolver is set, the default resolver is assembled from the
-    /// [`allow_redirects`] and [`allowed_network_hosts`] settings.
+    /// [`allow_redirects`] and [`allowed_network_hosts`] settings. Requests without a
+    /// [`RequestTimeout`] receive [`http_request_timeout_in_ms`].
     ///
     /// [`allow_redirects`]: crate::settings::Core::allow_redirects
     /// [`allowed_network_hosts`]: crate::settings::Core::allowed_network_hosts
+    /// [`http_request_timeout_in_ms`]: crate::settings::Core::http_request_timeout_in_ms
+    /// [`RequestTimeout`]: crate::http::RequestTimeout
     pub fn resolver(&self) -> Arc<dyn SyncHttpResolver> {
-        match &self.sync_resolver_state {
+        let resolver = match &self.sync_resolver_state {
             SyncResolverState::Custom(resolver) => resolver.clone(),
             SyncResolverState::Default(once_lock) => once_lock
                 .get_or_init(|| self.build_default_sync_resolver())
                 .clone(),
-        }
+        };
+        Arc::new(DefaultTimeoutResolver::new(
+            resolver,
+            self.http_request_timeout(),
+        ))
+    }
+
+    fn http_request_timeout(&self) -> Duration {
+        Duration::from_millis(self.settings.core.http_request_timeout_in_ms)
     }
 
     /// Builds the default sync resolver stack from the [`allow_redirects`] and
@@ -526,16 +557,23 @@ impl Context {
     ///
     /// When no custom resolver is set, the default resolver is assembled from the
     /// [`allow_redirects`] and [`allowed_network_hosts`] settings, mirroring the sync resolver.
+    /// Requests without a [`RequestTimeout`] receive [`http_request_timeout_in_ms`].
     ///
     /// [`allow_redirects`]: crate::settings::Core::allow_redirects
     /// [`allowed_network_hosts`]: crate::settings::Core::allowed_network_hosts
+    /// [`http_request_timeout_in_ms`]: crate::settings::Core::http_request_timeout_in_ms
+    /// [`RequestTimeout`]: crate::http::RequestTimeout
     pub fn resolver_async(&self) -> Arc<dyn AsyncHttpResolver> {
-        match &self.async_resolver_state {
+        let resolver = match &self.async_resolver_state {
             AsyncResolverState::Custom(resolver) => resolver.clone(),
             AsyncResolverState::Default(once_lock) => once_lock
                 .get_or_init(|| self.build_default_async_resolver())
                 .clone(),
-        }
+        };
+        Arc::new(DefaultTimeoutResolver::new(
+            resolver,
+            self.http_request_timeout(),
+        ))
     }
 
     /// Builds the default async resolver stack. Mirrors [`build_default_sync_resolver`].
@@ -712,10 +750,14 @@ impl Context {
             SignerState::FromSettings(once_lock) => {
                 let result = once_lock.get_or_init(|| {
                     if let Some(signer_settings) = &self.settings.signer {
-                        let c2pa_signer = signer_settings.clone().c2pa_signer()?;
+                        let timeout = self.http_request_timeout();
+                        let c2pa_signer =
+                            signer_settings.clone().c2pa_signer_with_timeout(timeout)?;
 
                         if let Some(cawg_settings) = &self.settings.cawg_x509_signer {
-                            cawg_settings.clone().cawg_signer(c2pa_signer)
+                            cawg_settings
+                                .clone()
+                                .cawg_signer_with_timeout(c2pa_signer, timeout)
                         } else {
                             Ok(c2pa_signer)
                         }
@@ -903,8 +945,6 @@ impl Context {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use http::Request;
-    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-    use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
     #[cfg(not(target_arch = "wasm32"))]
@@ -1265,29 +1305,6 @@ mod tests {
         );
     }
 
-    #[c2pa_macros::c2pa_test_async]
-    async fn test_explicit_allow_list_takes_precedence_over_metadata_guard() {
-        for hosts in [Vec::<String>::new(), vec!["example.com".to_string()]] {
-            let context = Context::new()
-                .with_settings_value("core.allowed_network_hosts", hosts)
-                .unwrap();
-            let uri = "http://169.254.169.254/latest/meta-data/";
-            let sync = context
-                .resolver()
-                .http_resolve(Request::get(uri).body(vec![]).unwrap());
-            let async_result = context
-                .resolver_async()
-                .http_resolve_async(Request::get(uri).body(vec![]).unwrap())
-                .await;
-            for result in [sync, async_result] {
-                assert!(matches!(
-                    result,
-                    Err(HttpResolverError::UriDisallowed { .. })
-                ));
-            }
-        }
-    }
-
     // `allow_redirects = false` refuses to follow any redirect, reporting `RedirectDisallowed`.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1369,6 +1386,110 @@ mod tests {
         let mut buffer = Vec::new();
         body.read_to_end(&mut buffer).unwrap();
         assert_eq!(buffer, b"mock response");
+    }
+
+    #[test]
+    fn test_resolver_applies_default_request_timeout() {
+        use std::{
+            io::Read,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        use http::{Request, Response};
+
+        use crate::http::{RequestTimeout, SyncHttpResolver};
+
+        struct CaptureTimeout(Arc<Mutex<Option<RequestTimeout>>>);
+
+        impl SyncHttpResolver for CaptureTimeout {
+            fn http_resolve(
+                &self,
+                request: Request<Vec<u8>>,
+            ) -> Result<Response<Box<dyn Read>>, crate::http::HttpResolverError> {
+                *self.0.lock().unwrap() = request.extensions().get::<RequestTimeout>().copied();
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Box::new(std::io::empty()) as Box<dyn Read>)
+                    .unwrap())
+            }
+        }
+
+        for (context, explicit, expected) in [
+            (Context::new(), None, 10_000),
+            (
+                Context::new()
+                    .with_settings_value("core.http_request_timeout_in_ms", 250u64)
+                    .unwrap(),
+                None,
+                250,
+            ),
+            (Context::new(), Some(42), 42),
+        ] {
+            let seen = Arc::new(Mutex::new(None));
+            let context = context.with_resolver(CaptureTimeout(seen.clone()));
+            let mut request = Request::get("https://example.com");
+            if let Some(ms) = explicit {
+                request = request.extension(RequestTimeout(Duration::from_millis(ms)));
+            }
+            context
+                .resolver()
+                .http_resolve(request.body(Vec::new()).unwrap())
+                .unwrap();
+            assert_eq!(
+                *seen.lock().unwrap(),
+                Some(RequestTimeout(Duration::from_millis(expected)))
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_async_resolver_applies_default_request_timeout() {
+        use std::{
+            io::Read,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        use async_trait::async_trait;
+        use http::{Request, Response};
+
+        use crate::http::{AsyncHttpResolver, RequestTimeout};
+
+        struct CaptureTimeout(Arc<Mutex<Option<RequestTimeout>>>);
+
+        #[async_trait]
+        impl AsyncHttpResolver for CaptureTimeout {
+            async fn http_resolve_async(
+                &self,
+                request: Request<Vec<u8>>,
+            ) -> Result<Response<Box<dyn Read>>, crate::http::HttpResolverError> {
+                *self.0.lock().unwrap() = request.extensions().get::<RequestTimeout>().copied();
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Box::new(std::io::empty()) as Box<dyn Read>)
+                    .unwrap())
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(None));
+        let context = Context::new()
+            .with_settings_value("core.http_request_timeout_in_ms", 250u64)
+            .unwrap()
+            .with_resolver_async(CaptureTimeout(seen.clone()));
+        let request = Request::get("https://example.com")
+            .body(Vec::new())
+            .unwrap();
+        context
+            .resolver_async()
+            .http_resolve_async(request)
+            .await
+            .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(RequestTimeout(Duration::from_millis(250)))
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

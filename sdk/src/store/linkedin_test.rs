@@ -169,6 +169,13 @@ fn aggregate_none_and_explicit_context_routes_preserve_semantics() {
             .len(),
         2
     );
+    assert!(matches!(
+        crate::settings::with_decompressed_store_limit(0, || {
+            Store::from_jumbf_with_context(&bytes, &mut StatusTracker::default(), &Context::new())
+                .map(|_| ())
+        }),
+        Err(Error::InsufficientMemory)
+    ));
 }
 
 fn make_brotli_bomb_jumbf(decompressed_size: usize) -> Vec<u8> {

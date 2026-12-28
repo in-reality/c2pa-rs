@@ -14,8 +14,6 @@
 //! Assertion helpers to build, validate, and parse assertions.
 
 mod actions;
-#[allow(deprecated)]
-pub use actions::c2pa_reason;
 pub(crate) use actions::V2_DEPRECATED_ACTIONS;
 pub use actions::{
     c2pa_action, Action, ActionParameters, ActionTemplate, Actions, C2paReason, DigitalSourceType,
@@ -31,7 +29,7 @@ pub use asset_types::{AssetTypeEnum, AssetTypes};
 mod bmff_hash;
 pub use bmff_hash::{
     compute_bmff_flat_hash, compute_bmff_mdat_merkle_roots, BmffHash, BmffMerkleMap, DataMap,
-    ExclusionsMap, MerkleMap, SubsetMap, VecByteBuf,
+    ExclusionsMap, MerkleMap, MerkleUuidBoxes, SubsetMap, VecByteBuf,
 };
 
 mod box_hash;

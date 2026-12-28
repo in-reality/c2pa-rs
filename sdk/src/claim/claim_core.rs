@@ -49,7 +49,10 @@ use crate::{
     },
     salt::{DefaultSalt, SaltGenerator},
     settings::MAX_ASSERTIONS,
-    utils::hash_utils::{hash_by_alg, vec_compare},
+    utils::{
+        hash_utils::{hash_by_alg, vec_compare},
+        json_b64::cbor_to_json_b64,
+    },
     ClaimGeneratorInfo,
 };
 
@@ -1097,15 +1100,6 @@ impl Claim {
         }
     }
 
-    /// Deprecated in  C2PA 2.4 or greater compatible manifests. Replaced by equiveaent value in ClaimGeneratorInfo.
-    #[deprecated(
-        since = "0.91.0",
-        note = "The `specVersion` claim field is deprecated from C2PA spec version 2.4. Use `ClaimGeneratorInfo::set_spec_version` instead. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-    )]
-    pub fn set_spec_version(&mut self, spec_version: Option<String>) {
-        self.spec_version = spec_version;
-    }
-
     pub fn add_claim_generator_hint(&mut self, hint_key: &str, hint_value: Value) {
         if self.claim_generator_hints.is_none() {
             self.claim_generator_hints = Some(HashMap::new());
@@ -1164,7 +1158,7 @@ impl Claim {
         &mut self,
         assertion_builder: &impl AssertionBase,
     ) -> Result<C2PAAssertion> {
-        self.add_assertion_impl(assertion_builder, &DefaultSalt::default(), false)
+        self.add_assertion_impl(assertion_builder, &DefaultSalt::default(), false, None)
     }
 
     /// Same as add_assertion but forces addition to created_assertions for Claims V2
@@ -1172,7 +1166,38 @@ impl Claim {
         &mut self,
         assertion_builder: &impl AssertionBase,
     ) -> Result<C2PAAssertion> {
-        self.add_assertion_impl(assertion_builder, &DefaultSalt::default(), true)
+        self.add_assertion_impl(assertion_builder, &DefaultSalt::default(), true, None)
+    }
+
+    /// Same as `add_assertion`/`add_created_assertion`, but reuses `preferred_label` verbatim
+    /// (instead of assigning the next positional `__N` instance) when that label is a free slot
+    /// for this assertion's base label.
+    ///
+    /// A round-tripped ingredient (rebuilt via [`crate::Ingredient::from_ingredient_uri`], e.g.
+    /// through [`crate::Builder::with_archive`] or [`crate::Reader::into_builder`]) already carries
+    /// the JUMBF label it was assigned the first time it was added to a claim. Re-adding it to a
+    /// new claim via plain positional numbering can silently assign that label to a *different*
+    /// ingredient whenever ingredients are re-processed in a different relative order — which
+    /// happens whenever ingredients land in different created/gathered buckets, since a claim's
+    /// V2 wire format only preserves order within each bucket, not the original interleaving
+    /// across both (see `Claim::from_value`). Any reference to the old label that was already
+    /// baked into a `HashedUri` (e.g. an action's `ingredientIds`) would then point at the wrong
+    /// ingredient. Reusing the label keeps that identity stable across reloads.
+    ///
+    /// Falls back to positional numbering if `preferred_label` doesn't share this assertion's
+    /// base label, or if it's already taken by another assertion in this claim.
+    pub(crate) fn add_assertion_with_preferred_label(
+        &mut self,
+        assertion_builder: &impl AssertionBase,
+        add_as_created_assertion: bool,
+        preferred_label: Option<&str>,
+    ) -> Result<C2PAAssertion> {
+        self.add_assertion_impl(
+            assertion_builder,
+            &DefaultSalt::default(),
+            add_as_created_assertion,
+            preferred_label,
+        )
     }
 
     fn compatibility_checks(&self, assertion: &Assertion) -> Result<()> {
@@ -1252,6 +1277,7 @@ impl Claim {
         assertion_builder: &impl AssertionBase,
         salt_generator: &impl SaltGenerator,
         add_as_created_assertion: bool,
+        preferred_label: Option<&str>,
     ) -> Result<C2PAAssertion> {
         // Enforce the per-manifest assertion limit to prevent resource exhaustion
         // regardless of how the claim is constructed.
@@ -1265,8 +1291,20 @@ impl Claim {
         let assertion = assertion_builder.to_assertion()?;
         let assertion_label = assertion.label();
 
-        // Update label if there are multiple instances of the same claim type.
-        let as_label = self.make_assertion_instance_label(assertion_label.as_ref());
+        // Update label if there are multiple instances of the same claim type. Reuse
+        // `preferred_label` verbatim when it names a free slot for this assertion's base label
+        // (see `add_assertion_with_preferred_label`); otherwise fall back to the next positional
+        // instance.
+        let as_label = match preferred_label {
+            Some(label)
+                if labels::parse_label(label).0 == labels::parse_label(&assertion_label).0
+                    && labels::parse_label(label).1 == labels::parse_label(&assertion_label).1
+                    && !self.assertion_store.iter().any(|ca| ca.label() == label) =>
+            {
+                label.to_string()
+            }
+            _ => self.make_assertion_instance_label(assertion_label.as_ref()),
+        };
         // get base label and instance
         let (base_label, _version, instance) = labels::parse_label(&as_label);
 
@@ -2072,18 +2110,10 @@ impl Claim {
                             }
                             AssertionData::Cbor(x) => {
                                 // some types are not translatable to json so explicitly convert
-                                let buf: Vec<u8> = Vec::new();
-                                let mut from = c2pa_cbor::Deserializer::from_slice(x);
-                                let mut to = serde_json::Serializer::new(buf);
-
-                                serde_transcode::transcode(&mut from, &mut to)
-                                    .map_err(|err| Error::AssertionEncoding(err.to_string()))?;
-                                let buf2 = to.into_inner();
-
-                                let decoded: Value = serde_json::from_slice(&buf2)
+                                let cbor_value: c2pa_cbor::Value = c2pa_cbor::from_slice(x)
                                     .map_err(|err| Error::AssertionEncoding(err.to_string()))?;
 
-                                json_map.insert(label, decoded);
+                                json_map.insert(label, cbor_to_json_b64(cbor_value));
                             }
                             AssertionData::Binary(x) => {
                                 // binary vecs
@@ -2162,16 +2192,9 @@ impl Claim {
                             }
                             AssertionData::Cbor(x) => {
                                 // some types are not translatable to json so explicitly convert
-                                let buf: Vec<u8> = Vec::new();
-                                let mut from = c2pa_cbor::Deserializer::from_slice(x);
-                                let mut to = serde_json::Serializer::new(buf);
-
-                                serde_transcode::transcode(&mut from, &mut to)
+                                let cbor_value: c2pa_cbor::Value = c2pa_cbor::from_slice(x)
                                     .map_err(|err| Error::AssertionEncoding(err.to_string()))?;
-                                let buf2 = to.into_inner();
-
-                                let d: Value = serde_json::from_slice(&buf2)
-                                    .map_err(|err| Error::AssertionEncoding(err.to_string()))?;
+                                let d = cbor_to_json_b64(cbor_value);
 
                                 let j = JsonOrderedAssertionData {
                                     label: claim_assertion.label().to_owned(),
@@ -2319,24 +2342,18 @@ impl Claim {
         &self,
         assertion_label: &str,
     ) -> Option<(&C2PAAssertion, ClaimAssertionType)> {
-        if self.version() < 2 {
-            let a = self
-                .assertions()
-                .iter()
-                .find(|hashed_uri| hashed_uri.url().contains(assertion_label))?;
+        // `assertion_label` is the full label (with version and instance). Every
+        // assertion URL ends with `c2pa.assertions/<label>`, so match that suffix.
+        let suffix = format!("{ASSERTIONS}/{assertion_label}");
+        let is_exact_match = |hashed_uri: &&C2PAAssertion| hashed_uri.url().ends_with(&suffix);
 
+        if self.version() < 2 {
+            let a = self.assertions().iter().find(is_exact_match)?;
             Some((a, ClaimAssertionType::V1))
-        } else if let Some(a) = self
-            .created_assertions()
-            .iter()
-            .find(|hashed_uri| hashed_uri.url().contains(assertion_label))
-        {
+        } else if let Some(a) = self.created_assertions().iter().find(is_exact_match) {
             Some((a, ClaimAssertionType::Created))
         } else {
-            let a = self
-                .gathered_assertions()?
-                .iter()
-                .find(|hashed_uri| hashed_uri.url().contains(assertion_label))?;
+            let a = self.gathered_assertions()?.iter().find(is_exact_match)?;
 
             Some((a, ClaimAssertionType::Gathered))
         }

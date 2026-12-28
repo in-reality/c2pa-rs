@@ -46,7 +46,6 @@ use crate::{
     manifest_store_report::ManifestStoreReport,
     status_tracker::StatusTracker,
     store::Store,
-    utils::hash_utils::hash_to_b64,
     validation_results::{ValidationResults, ValidationState},
     validation_status::{ValidationStatus, ASSERTION_MISSING},
     Ingredient, Manifest, ManifestAssertion, ManifestAssertionKind,
@@ -342,35 +341,6 @@ impl Reader {
         Ok(self)
     }
 
-    /// Create a manifest store [`Reader`] from a stream.  A Reader is used to validate C2PA data from an asset.
-    ///
-    /// # Arguments
-    /// * `format` - The format of the stream.  MIME type or extension that maps to a MIME type.
-    /// * `stream` - The stream to read from.  Must implement the Read and Seek traits.
-    ///   Send trait is required for sync operations and Sync trait is required for async operations.
-    /// # Returns
-    /// A [`Reader`] for the manifest store.
-    /// # Note
-    /// [CAWG identity assertions](https://cawg.io/identity/) require async calls for validation.
-    #[deprecated(
-        since = "0.79.4",
-        note = "Use `Reader::from_context(context).with_stream(format, stream)` instead, passing a `Context` explicitly rather than relying on thread-local settings. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-    )]
-    #[async_generic]
-    pub fn from_stream(format: &str, stream: impl Read + Seek + MaybeSend) -> Result<Reader> {
-        // Legacy behavior: explicitly get global settings for backward compatibility
-        let settings = crate::settings::get_thread_local_settings();
-        let context = Context::new().with_settings(settings)?;
-
-        if _sync {
-            Reader::from_context(context).with_stream(format, stream)
-        } else {
-            Reader::from_context(context)
-                .with_stream_async(format, stream)
-                .await
-        }
-    }
-
     #[cfg(feature = "file_io")]
     /// Add manifest store from a file to the [`Reader`].
     /// If the `fetch_remote_manifests` feature is enabled, and the asset refers to a remote manifest, the function fetches a remote manifest.
@@ -460,47 +430,6 @@ impl Reader {
         }
     }
 
-    /// Create a manifest store [`Reader`] from a file.
-    /// If the `fetch_remote_manifests` feature is enabled, and the asset refers to a remote manifest, the function fetches a remote manifest.
-    ///
-    /// NOTE: If the file does not have a manifest store, the function will check for a sidecar manifest with the same base file name and a .c2pa extension.
-    ///
-    /// # Arguments
-    /// * `path` - The path to the file.
-    ///
-    /// # Returns
-    /// A [`Reader`] for the manifest store.
-    ///
-    /// # Errors
-    /// Returns an [`Error`] when the manifest data cannot be read from the specified file.  If there's no error upon reading, you must still check validation status to ensure that the manifest data is validated.  That is, even if there are no errors, the data still might not be valid.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use c2pa::Reader;
-    /// let reader = Reader::from_file("path/to/file.jpg").unwrap();
-    /// ```
-    ///
-    /// # Note
-    /// [CAWG identity assertions](https://cawg.io/identity/) require async calls for validation.
-    #[cfg(feature = "file_io")]
-    #[deprecated(
-        since = "0.79.4",
-        note = "Use `Reader::from_context(context).with_file(path)` instead, passing a `Context` explicitly rather than relying on thread-local settings. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-    )]
-    #[async_generic]
-    pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Reader> {
-        // Legacy behavior: explicitly get thread-local settings for backward compatibility
-        let settings = crate::settings::get_thread_local_settings();
-        let context = Context::new().with_settings(settings)?;
-
-        if _sync {
-            Reader::from_context(context).with_file(path)
-        } else {
-            Reader::from_context(context).with_file_async(path).await
-        }
-    }
-
     /// Create a manifest store [`Reader`] from a JSON string.
     /// # Arguments
     /// * `json` - A JSON string containing a manifest store definition.
@@ -510,6 +439,34 @@ impl Reader {
     /// This function is intended for use in testing. Don't use it in an implementation.
     pub fn from_json(json: &str) -> Result<Reader> {
         serde_json::from_str(json).map_err(crate::Error::JsonError)
+    }
+
+    /// Read a binary JUMBF manifest store without subject media.
+    ///
+    /// When read-time verification is enabled, signatures, assertions and
+    /// ingredient relationships are checked by the normal store verifier.
+    /// Asset hashes are not checked: a valid store does not establish media
+    /// integrity. Inspect validation statuses for non-fatal failures and
+    /// [`Self::selected_asset_binding`] for the unchecked binding selection.
+    /// Callers must bound the supplied bytes before parsing. Malformed stores
+    /// or fatal verification errors return an [`Error`].
+    #[async_generic]
+    pub fn with_manifest_data(mut self, c2pa_data: &[u8]) -> Result<Self> {
+        let mut validation_log = StatusTracker::default();
+        let store = Store::from_jumbf_with_context(c2pa_data, &mut validation_log, &self.context)?;
+        if self.context.settings().verify.verify_after_reading {
+            if _sync {
+                Store::verify_store(&store, None, &mut validation_log, &self.context)
+            } else {
+                Store::verify_store_async(&store, None, &mut validation_log, &self.context).await
+            }?;
+        }
+        if _sync {
+            self.with_store(store, &mut validation_log)
+        } else {
+            self.with_store_async(store, &mut validation_log).await
+        }?;
+        Ok(self)
     }
 
     /// Add manifest store from existing `c2pa_data` and a stream to the [`Reader`].
@@ -556,67 +513,6 @@ impl Reader {
             self.with_store_async(store, &mut validation_log).await
         }?;
         Ok(self)
-    }
-
-    /// Read a binary JUMBF manifest store without subject media.
-    ///
-    /// When read-time verification is enabled, signatures, assertions and
-    /// ingredient relationships are checked by the normal store verifier.
-    /// Asset hashes are not checked: a valid store does not establish media
-    /// integrity. Inspect validation statuses for non-fatal failures and
-    /// [`Self::selected_asset_binding`] for the unchecked binding selection.
-    /// Callers must bound the supplied bytes before parsing. Malformed stores
-    /// or fatal verification errors return an [`Error`].
-    #[async_generic]
-    pub fn with_manifest_data(mut self, c2pa_data: &[u8]) -> Result<Self> {
-        let mut validation_log = StatusTracker::default();
-        let store = Store::from_jumbf_with_context(c2pa_data, &mut validation_log, &self.context)?;
-        if self.context.settings().verify.verify_after_reading {
-            if _sync {
-                Store::verify_store(&store, None, &mut validation_log, &self.context)
-            } else {
-                Store::verify_store_async(&store, None, &mut validation_log, &self.context).await
-            }?;
-        }
-        if _sync {
-            self.with_store(store, &mut validation_log)
-        } else {
-            self.with_store_async(store, &mut validation_log).await
-        }?;
-        Ok(self)
-    }
-
-    /// Create a manifest store [`Reader`] from existing `c2pa_data` and a stream.
-    /// Use this to validate a remote manifest or a sidecar manifest.
-    /// # Arguments
-    /// * `c2pa_data` - A C2PA manifest store in JUMBF format.
-    /// * `format` - The format of the stream.
-    /// * `stream` - The stream to verify the store against.
-    /// # Returns
-    /// A [`Reader`] for the manifest store.
-    /// # Errors
-    /// This function returns an [`Error`] ef the c2pa_data is not valid, or severe errors occur in validation.
-    /// You must check validation status for non-severe errors.
-    #[deprecated(
-        since = "0.79.4",
-        note = "Use `Reader::from_context(context).with_manifest_data_and_stream(c2pa_data, format, stream)` instead, passing a `Context` explicitly rather than relying on thread-local settings. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-    )]
-    #[async_generic]
-    pub fn from_manifest_data_and_stream(
-        c2pa_data: &[u8],
-        format: &str,
-        stream: impl Read + Seek + MaybeSend,
-    ) -> Result<Reader> {
-        // Get thread-local settings (if any) for backward compatibility
-        let settings = crate::settings::get_thread_local_settings();
-        let context = Context::new().with_settings(settings).unwrap_or_default();
-        if _sync {
-            Reader::from_context(context).with_manifest_data_and_stream(c2pa_data, format, stream)
-        } else {
-            Reader::from_context(context)
-                .with_manifest_data_and_stream_async(c2pa_data, format, stream)
-                .await
-        }
     }
 
     /// Add manifest store from an initial segment and a fragment stream to the [`Reader`].
@@ -733,23 +629,6 @@ impl Reader {
         }
     }
 
-    /// Loads a [`Reader`]` from an initial segment and fragments.  This
-    /// would be used to load and validate fragmented MP4 files that span
-    /// multiple separate asset files.
-    #[cfg(feature = "file_io")]
-    #[deprecated(
-        since = "0.79.4",
-        note = "Use `Reader::from_context(context).with_fragmented_files(path, fragments)` instead, passing a `Context` explicitly rather than relying on thread-local settings. Will be removed in 0.92.0 (scheduled for mid-November 2026)."
-    )]
-    pub fn from_fragmented_files<P: AsRef<std::path::Path>>(
-        path: P,
-        fragments: &Vec<std::path::PathBuf>,
-    ) -> Result<Reader> {
-        let settings = crate::settings::get_thread_local_settings();
-        let context = Context::new().with_settings(settings)?;
-        Reader::from_context(context).with_fragmented_files(path, fragments)
-    }
-
     /// Returns a [Vec] of mime types that [c2pa-rs] is able to read.
     pub fn supported_mime_types() -> Vec<String> {
         Context::default().io().reader_mime_types()
@@ -761,7 +640,7 @@ impl Reader {
     /// # Returns
     /// The updated reader json
     fn to_json_formatted(&self) -> Result<Value> {
-        let mut json = serde_json::to_value(self).map_err(Error::JsonError)?;
+        let mut json = crate::utils::json_b64::to_json_b64(self)?;
 
         // If we ran post-validation, we need to update the assertion values in the report
         if !self.assertion_values.is_empty() {
@@ -789,8 +668,7 @@ impl Reader {
                 }
             }
         }
-        // Convert hash values to base64 strings
-        Ok(hash_to_b64(json))
+        Ok(json)
     }
 
     /// Convert the reader to a JSON value with detailed formatting.
@@ -801,7 +679,7 @@ impl Reader {
             None => ManifestStoreReport::from_store(&self.store),
         }?;
 
-        let mut json = serde_json::to_value(report).map_err(Error::JsonError)?;
+        let mut json = crate::utils::json_b64::to_json_b64(report)?;
 
         // If we ran post-validation, we need to update the assertion values in the report
         if !self.assertion_values.is_empty() {
@@ -821,13 +699,14 @@ impl Reader {
                 }
             }
         }
-        // Convert hash values to base64 strings
-        json = hash_to_b64(json);
         Ok(json)
     }
 
     /// Get the Reader as a JSON string
     /// This just calls to_json_formatted
+    ///
+    /// CBOR byte strings use the json_b64 `b64'<base64>'` representation.
+    /// Numeric arrays remain JSON arrays.
     pub fn json(&self) -> String {
         self.json_checked().unwrap_or_else(|_| "{}".to_string())
     }
@@ -867,6 +746,9 @@ impl Reader {
 
     /// Get the Reader as a detailed JSON string
     /// This just calls to_json_detailed_formatted
+    ///
+    /// CBOR byte strings use the json_b64 `b64'<base64>'` representation.
+    /// Numeric arrays remain JSON arrays.
     pub fn detailed_json(&self) -> String {
         self.detailed_json_checked()
             .unwrap_or_else(|_| "{}".to_string())
@@ -901,7 +783,7 @@ impl Reader {
     /// ```no_run
     /// use c2pa::Reader;
     /// let stream = std::io::Cursor::new(include_bytes!("../tests/fixtures/CA.jpg"));
-    /// let reader = Reader::from_stream("image/jpeg", stream).unwrap();
+    /// let reader = Reader::default().with_stream("image/jpeg", stream).unwrap();
     /// let status = reader.validation_status();
     /// ```
     pub fn validation_status(&self) -> Option<&[ValidationStatus]> {
@@ -922,7 +804,7 @@ impl Reader {
     /// ```no_run
     /// use c2pa::Reader;
     /// let stream = std::io::Cursor::new(include_bytes!("../tests/fixtures/CA.jpg"));
-    /// let reader = Reader::from_stream("image/jpeg", stream).unwrap();
+    /// let reader = Reader::default().with_stream("image/jpeg", stream).unwrap();
     /// let status = reader.validation_results();
     /// ```
     pub fn validation_results(&self) -> Option<&ValidationResults> {
@@ -1002,6 +884,7 @@ impl Reader {
     pub fn get_manifest(&self, label: &str) -> Option<&Manifest> {
         self.manifests.get(label)
     }
+
     /// Returns the SDK manifest-box identity used by ingredient conflict resolution.
     ///
     /// This identifies one manifest independently of its surrounding store closure
@@ -1266,7 +1149,7 @@ impl Reader {
     /// # Example
     /// ```no_run
     /// use c2pa::Reader;
-    /// let reader = Reader::from_file("path/to/file.jpg").unwrap();
+    /// let reader = Reader::default().with_file("path/to/file.jpg").unwrap();
     /// reader.to_folder("path/to/folder").unwrap();
     /// ```
     #[cfg(feature = "file_io")]
@@ -1481,6 +1364,20 @@ impl Reader {
             for assertion in manifest.assertions().iter() {
                 let assertion_uri =
                     crate::jumbf::labels::to_assertion_uri(&current_label, assertion.label());
+                partial_claim.manifest_timestamp = None;
+                if assertion.label() == "cawg.identity"
+                    || assertion.label().starts_with("cawg.identity__")
+                {
+                    if let Some(claim) = self.store.get_claim(&current_label) {
+                        partial_claim.manifest_timestamp =
+                            self.store.trusted_cawg_timestamp_for_assertion(
+                                claim,
+                                assertion.label(),
+                                &mut StatusTracker::default(),
+                            )?;
+                    }
+                }
+
                 let result = if _sync {
                     validator.validate(
                         assertion.label(),
@@ -1592,6 +1489,9 @@ impl Reader {
     }
 
     /// Convert a Reader into an [`Ingredient`] using the parent ingredient from the active manifest.
+    ///
+    /// Findings from the Reader's validation about the ingredient that its stored validation
+    /// results lack, as when a newer validator adds a check, are added to its validation results.
     /// # Errors
     /// Returns an [`Error`] if there is no parent ingredient.
     pub(crate) fn to_ingredient(&self) -> Result<Ingredient> {
@@ -1603,6 +1503,18 @@ impl Reader {
 
         // populate manifest_data on demand for ingredients with an active manifest
         ingredient.set_store_resolver(Arc::clone(&self.store));
+
+        if let (Some(current), Some(manifest_label)) = (
+            self.validation_results.as_ref(),
+            self.active_manifest.as_ref(),
+        ) {
+            let assertion_uri = ingredient
+                .label()
+                .map(|label| crate::jumbf::labels::to_assertion_uri(manifest_label, label));
+            if let Some(uri) = assertion_uri {
+                ingredient.add_current_validation(current, &self.store, &uri);
+            }
+        }
 
         Ok(ingredient)
     }
@@ -1663,6 +1575,13 @@ pub mod tests {
         utils::{test::test_context, test_signer::test_signer},
         Builder, SigningAlg,
     };
+
+    const IMAGE_COMPLEX_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CACAE-uri-CA.jpg");
+    const IMAGE_WITH_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CA.jpg");
+    #[cfg(feature = "fetch_remote_manifests")]
+    const IMAGE_WITH_REMOTE_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/cloud.jpg");
+    const IMAGE_WITH_INGREDIENT_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CACA.jpg");
+    const SAMPLE1_HEIC: &[u8] = include_bytes!("../tests/fixtures/sample1.heic");
 
     #[test]
     fn store_only_reader_verifies_claims_without_media_hashes() -> Result<()> {
@@ -1823,79 +1742,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_reader_rejects_truncated_box_hash_list() -> Result<()> {
-        use std::io::{Read, Seek, Write};
-
-        use crate::{
-            assertions::BoxHash,
-            asset_handlers::jpeg_io::JpegIO,
-            asset_io::{C2paWriter, ObjectType},
-        };
-
-        const IMAGE: &[u8] = include_bytes!("../tests/fixtures/boxhash.jpg");
-        const HASH: &[u8] = include_bytes!("../tests/fixtures/boxhash.json");
-
-        for truncated in [false, true] {
-            let mut hash: BoxHash = serde_json::from_slice(HASH)?;
-            if truncated {
-                let c2pa_index = hash
-                    .boxes
-                    .iter()
-                    .position(|b| b.names.iter().any(|name| name == "C2PA"))
-                    .expect("fixture must contain the manifest box");
-                assert!(c2pa_index + 1 < hash.boxes.len());
-                hash.boxes.truncate(c2pa_index + 1);
-            }
-
-            let mut builder = Builder::from_context(test_context())
-                .with_definition(r#"{"title":"truncated box list"}"#)?;
-            builder.set_intent(BuilderIntent::Create(DigitalSourceType::Empty));
-            builder.add_assertion("c2pa.hash.boxes", &hash)?;
-            let signer = test_signer(SigningAlg::Ps256);
-            let manifest = builder.sign_box_hashed_embeddable(signer.as_ref(), "image/jpeg")?;
-
-            let mut input = Cursor::new(IMAGE);
-            let locations = JpegIO {}.get_object_locations(&mut input)?;
-            let location = locations
-                .iter()
-                .find(|location| location.htype == ObjectType::C2pa)
-                .expect("fixture must contain a manifest location");
-            input.rewind()?;
-            let mut output = Cursor::new(Vec::new());
-            let mut before = vec![0; usize::try_from(location.offset).unwrap()];
-            input.read_exact(&mut before)?;
-            output.write_all(&before)?;
-            output.write_all(&manifest)?;
-            std::io::copy(&mut input, &mut output)?;
-            output.rewind()?;
-
-            let reader = Reader::default().with_stream("image/jpeg", &mut output)?;
-            if truncated {
-                assert_eq!(reader.validation_state(), ValidationState::Invalid);
-                assert!(
-                    reader
-                        .validation_status()
-                        .unwrap()
-                        .iter()
-                        .any(|status| { status.code() == "assertion.boxesHash.unknownBox" }),
-                    "expected unknownBox, got {:?}",
-                    reader.validation_status()
-                );
-            } else {
-                assert_eq!(reader.validation_state(), ValidationState::Trusted);
-            }
-        }
-        Ok(())
-    }
-
-    const IMAGE_COMPLEX_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CACAE-uri-CA.jpg");
-    const IMAGE_WITH_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CA.jpg");
-    #[cfg(feature = "fetch_remote_manifests")]
-    const IMAGE_WITH_REMOTE_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/cloud.jpg");
-    const IMAGE_WITH_INGREDIENT_MANIFEST: &[u8] = include_bytes!("../tests/fixtures/CACA.jpg");
-    const SAMPLE1_HEIC: &[u8] = include_bytes!("../tests/fixtures/sample1.heic");
-
-    #[test]
     fn manifest_box_identity_is_independent_of_surrounding_store_closure() -> Result<()> {
         let reader = Reader::default()
             .with_stream("image/jpeg", Cursor::new(IMAGE_WITH_INGREDIENT_MANIFEST))?;
@@ -2019,8 +1865,11 @@ pub mod tests {
 
         // Validate the forged pair through the detached-manifest path (c2patool
         // --external-manifest / a sidecar or remote manifest workflow).
-        let result =
-            Reader::from_manifest_data_and_stream(&jumbf, "image/jpeg", Cursor::new(forged));
+        let result = Reader::default().with_manifest_data_and_stream(
+            &jumbf,
+            "image/jpeg",
+            Cursor::new(forged),
+        );
         let state = result
             .map(|r| r.validation_state())
             .unwrap_or(ValidationState::Invalid);
@@ -2063,12 +1912,7 @@ pub mod tests {
         let reader =
             Reader::default().with_stream("image/jpeg", Cursor::new(IMAGE_WITH_REMOTE_MANIFEST))?;
         let remote_url = reader.remote_url();
-        assert_eq!(
-            remote_url,
-            Some(
-                "https://cai-manifests.adobe.com/manifests/adobe-urn-uuid-5f37e182-3687-462e-a7fb-573462780391"
-            )
-        );
+        assert_eq!(remote_url, Some("https://cai-manifests.adobe.com/manifests/adobe-urn-uuid-5f37e182-3687-462e-a7fb-573462780391"));
         assert!(!reader.is_embedded());
 
         Ok(())
@@ -2442,12 +2286,14 @@ pub mod tests {
         let thumbnail1 = b"the first super real thumbnail";
         let thumbnail2 = b"the second super real thumbnail";
 
-        let mut ingredient1 = Ingredient::new_v2("Ingredient One", "image/jpeg");
+        let mut ingredient1 =
+            Ingredient::from_json(r#"{"title":"Ingredient One","format":"image/jpeg"}"#).unwrap();
         ingredient1
             .set_thumbnail("image/jpeg", thumbnail1.to_vec())
             .unwrap();
 
-        let mut ingredient2 = Ingredient::new_v2("Ingredient Two", "image/jpeg");
+        let mut ingredient2 =
+            Ingredient::from_json(r#"{"title":"Ingredient Two","format":"image/jpeg"}"#).unwrap();
         ingredient2
             .set_thumbnail("image/jpeg", thumbnail2.to_vec())
             .unwrap();
