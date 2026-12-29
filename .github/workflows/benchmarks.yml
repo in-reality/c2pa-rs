@@ -51,7 +51,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: steps.cache-codspeed-build.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master@2026-06-30
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master@2026-06-30
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -111,7 +111,7 @@ jobs:
           aws-region: us-east-1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master@2026-06-30
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master@2026-06-30
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
