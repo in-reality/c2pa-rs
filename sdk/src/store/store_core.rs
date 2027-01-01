@@ -1725,15 +1725,17 @@ impl Store {
         // assertions in issue #2055.
         let dynamic_assertions = signer.dynamic_assertions();
         let sig = if !dynamic_assertions.is_empty() {
-            self.add_dynamic_assertion_placeholders(&dynamic_assertions)?;
+            let placeholder_uris = self.add_dynamic_assertion_placeholders(&dynamic_assertions)?;
+            let excluded_labels = Self::dynamic_assertion_placeholder_labels(&placeholder_uris);
 
             let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-            let mut preliminary_claim = PartialClaim::default();
-            for assertion in pc.assertions() {
-                preliminary_claim.add_assertion(assertion);
-            }
+            let mut preliminary_claim = PartialClaim::from_claim(pc, &excluded_labels);
 
-            self.write_dynamic_assertions(&dynamic_assertions, &mut preliminary_claim)?;
+            self.write_dynamic_assertions(
+                &dynamic_assertions,
+                &placeholder_uris,
+                &mut preliminary_claim,
+            )?;
 
             // Get pc again: write_dynamic_assertions replaced placeholder content
             // with the real assertions and cleared cached claim data, so the
@@ -1813,6 +1815,132 @@ impl Store {
         self.to_jumbf_internal(signer.reserve_size())
     }
 
+    /// Encode a valid CBOR placeholder of exact byte length `target_len` (>= 1),
+    /// handling all CBOR integer-width boundaries (`23->24`, `255->256`,
+    /// `65535->65536`) without under- or over-allocating.
+    fn exact_cbor_placeholder(target_len: usize) -> Result<Vec<u8>> {
+        if target_len == 0 {
+            return Err(Error::BadParam(
+                "dynamic assertion reserve_size must be at least 1 byte".to_string(),
+            ));
+        }
+        // Single CBOR byte string covers every length except 25, 258, 65539, 65540,
+        // where a 2-element array `[bstr(n), bstr(0)]` hits the exact boundary.
+        let encoded = match target_len {
+            1 => c2pa_cbor::to_vec(&c2pa_cbor::Value::Null)?,
+            2..=24 => c2pa_cbor::to_vec(&c2pa_cbor::Value::Bytes(vec![0u8; target_len - 1]))?,
+            25 => c2pa_cbor::to_vec(&c2pa_cbor::Value::Array(vec![
+                c2pa_cbor::Value::Bytes(vec![0u8; 22]),
+                c2pa_cbor::Value::Bytes(Vec::new()),
+            ]))?,
+            26..=257 => c2pa_cbor::to_vec(&c2pa_cbor::Value::Bytes(vec![0u8; target_len - 2]))?,
+            258 => c2pa_cbor::to_vec(&c2pa_cbor::Value::Array(vec![
+                c2pa_cbor::Value::Bytes(vec![0u8; 254]),
+                c2pa_cbor::Value::Bytes(Vec::new()),
+            ]))?,
+            259..=65_538 => c2pa_cbor::to_vec(&c2pa_cbor::Value::Bytes(vec![0u8; target_len - 3]))?,
+            65_539 => c2pa_cbor::to_vec(&c2pa_cbor::Value::Array(vec![
+                c2pa_cbor::Value::Bytes(vec![0u8; 65_534]),
+                c2pa_cbor::Value::Bytes(Vec::new()),
+            ]))?,
+            65_540 => c2pa_cbor::to_vec(&c2pa_cbor::Value::Array(vec![
+                c2pa_cbor::Value::Bytes(vec![0u8; 65_535]),
+                c2pa_cbor::Value::Bytes(Vec::new()),
+            ]))?,
+            _ => {
+                let Some(payload_len) = target_len.checked_sub(5) else {
+                    return Err(Error::JumbfCreationError);
+                };
+                if u32::try_from(payload_len).is_err() {
+                    return Err(Error::BadParam(
+                        "dynamic assertion reserve_size exceeds 32-bit CBOR length limit"
+                            .to_string(),
+                    ));
+                }
+                c2pa_cbor::to_vec(&c2pa_cbor::Value::Bytes(vec![0u8; payload_len]))?
+            }
+        };
+        if encoded.len() != target_len {
+            return Err(Error::JumbfCreationError);
+        }
+        Ok(encoded)
+    }
+
+    /// Collect the exact normalized JUMBF assertion instance labels belonging to
+    /// unfinalized dynamic assertion placeholders from the authoritative
+    /// `placeholder_uris` returned by [`Self::add_dynamic_assertion_placeholders`]
+    /// so they are excluded from [`PartialClaim::finalized_assertions`] without
+    /// hiding finalized static siblings that share the same base label.
+    pub(crate) fn dynamic_assertion_placeholder_labels(
+        placeholder_uris: &[HashedUri],
+    ) -> HashSet<String> {
+        placeholder_uris
+            .iter()
+            .map(|uri| {
+                let (raw_label, instance) = Claim::assertion_label_from_link(&uri.url());
+                Claim::label_with_instance(&raw_label, instance)
+            })
+            .collect()
+    }
+
+    /// Compute the adjusted `c2pa.signature` COSE reservation needed to absorb
+    /// dynamic assertion underfill so the finalized JUMBF store matches
+    /// `target_jumbf_len` byte-for-byte.
+    ///
+    /// Fails closed with [`Error::BadParam`] if the post-dynamic-assertion JUMBF
+    /// exceeds `target_jumbf_len` or cannot converge to an exact match.
+    pub(crate) fn adjusted_signature_reserve_size(
+        &self,
+        target_jumbf_len: usize,
+        base_reserve_size: usize,
+    ) -> Result<usize> {
+        let current_len = self.to_jumbf_internal(base_reserve_size)?.len();
+        match current_len.cmp(&target_jumbf_len) {
+            Ordering::Greater => Err(Error::BadParam(format!(
+                "dynamic assertions caused manifest size ({current_len} bytes) to exceed placeholder size ({target_jumbf_len} bytes)"
+            ))),
+            Ordering::Equal => Ok(base_reserve_size),
+            Ordering::Less => {
+                // `sign_claim_placeholder` clamps empty signatures to at least 32 bytes.
+                let mut candidate = base_reserve_size
+                    .max(32)
+                    .checked_add(target_jumbf_len - current_len)
+                    .ok_or_else(|| {
+                        Error::BadParam("adjusted signature reserve size overflow".to_string())
+                    })?;
+
+                for _ in 0..4 {
+                    let measured = self.to_jumbf_internal(candidate)?.len();
+                    match measured.cmp(&target_jumbf_len) {
+                        Ordering::Equal => return Ok(candidate),
+                        Ordering::Less => {
+                            candidate = candidate
+                                .checked_add(target_jumbf_len - measured)
+                                .ok_or_else(|| {
+                                    Error::BadParam(
+                                        "adjusted signature reserve size overflow".to_string(),
+                                    )
+                                })?;
+                        }
+                        Ordering::Greater => {
+                            candidate = candidate
+                                .checked_sub(measured - target_jumbf_len)
+                                .ok_or_else(|| {
+                                    Error::BadParam(
+                                        "adjusted signature reserve size underflow".to_string(),
+                                    )
+                                })?;
+                        }
+                    }
+                }
+
+                Err(Error::BadParam(format!(
+                    "could not adjust signature reserve size to match placeholder size ({target_jumbf_len} bytes)"
+                )))
+            }
+        }
+    }
+
     /// Inserts placeholders for dynamic assertions to be updated later.
     #[async_generic(async_signature(
         &mut self,
@@ -1827,77 +1955,90 @@ impl Store {
         }
 
         // Two passes since we are accessing two fields in self.
-        let mut assertions = Vec::new();
+        let mut assertions = Vec::with_capacity(dyn_assertions.len());
         for da in dyn_assertions.iter() {
+            let label = da.label();
+            if label.contains("__") || labels::instance(&label) > 0 {
+                return Err(Error::BadParam(format!(
+                    "dynamic assertion label '{label}' must not contain an instance suffix"
+                )));
+            }
             let reserve_size = da.reserve_size()?;
-            let data1 = c2pa_cbor::ser::to_vec_packed(&vec![0; reserve_size])?;
-            let cbor_delta = data1.len() - reserve_size;
-            let da_data = c2pa_cbor::ser::to_vec_packed(&vec![0; reserve_size - cbor_delta])?;
-            assertions.push(UserCbor::new(&da.label(), da_data));
+            let da_data = Self::exact_cbor_placeholder(reserve_size)?;
+            assertions.push((UserCbor::new(&label, da_data), da.is_created()));
         }
 
         let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
-        // add dynamic assertions (respects created_assertion_labels settings)
-        assertions.iter().map(|a| pc.add_assertion(a)).collect()
+        // Respect both `DynamicAssertion::is_created()` and `created_assertion_labels` settings.
+        assertions
+            .iter()
+            .map(|(a, is_created)| {
+                if *is_created {
+                    pc.add_created_assertion(a)
+                } else {
+                    pc.add_assertion(a)
+                }
+            })
+            .collect()
     }
 
     /// Write the dynamic assertions to the manifest.
     ///
-    /// Dynamic assertions are matched to the placeholders written by
-    /// [`add_dynamic_assertion_placeholders`] by label AND instance, in the
-    /// same order, so several dynamic assertions may share one label (for
-    /// example two `cawg.identity` assertions from different credential
-    /// holders, which become `cawg.identity` and `cawg.identity__1`).
+    /// Dynamic assertions are matched 1:1 to the authoritative `placeholder_uris`
+    /// returned by [`add_dynamic_assertion_placeholders`] so each dynamic assertion
+    /// receives and replaces its exact assigned `(raw_label, instance)` slot — even
+    /// when a finalized static sibling or another `.v1`-equivalent dynamic assertion
+    /// shares the same normalized base label.
     ///
     /// [`add_dynamic_assertion_placeholders`]: Self::add_dynamic_assertion_placeholders
     #[async_generic(async_signature(
         &mut self,
         dyn_assertions: &[Box<dyn AsyncDynamicAssertion>],
+        placeholder_uris: &[HashedUri],
         preliminary_claim: &mut PartialClaim,
     ))]
     #[allow(unused_variables)]
     pub(super) fn write_dynamic_assertions(
         &mut self,
         dyn_assertions: &[Box<dyn DynamicAssertion>],
+        placeholder_uris: &[HashedUri],
         preliminary_claim: &mut PartialClaim,
     ) -> Result<bool> {
         if dyn_assertions.is_empty() {
             return Ok(false);
         }
+        if dyn_assertions.len() != placeholder_uris.len() {
+            return Err(Error::BadParam(format!(
+                "dynamic assertion count ({}) does not match placeholder count ({})",
+                dyn_assertions.len(),
+                placeholder_uris.len()
+            )));
+        }
 
-        let mut final_assertions = Vec::new();
+        let mut final_assertions = Vec::with_capacity(dyn_assertions.len());
 
-        // Placeholders were added in this same order, so the n-th dynamic
-        // assertion carrying a given label is instance n of that label.
-        let mut instances: HashMap<String, usize> = HashMap::new();
-
-        for da in dyn_assertions.iter() {
-            let base_label = da.label();
-            let instance = match instances.get(&base_label) {
-                Some(n) => n + 1,
-                None => 0,
-            };
-            instances.insert(base_label.clone(), instance);
-            let label = Claim::label_with_instance(&base_label, instance);
+        for (da, placeholder_uri) in dyn_assertions.iter().zip(placeholder_uris.iter()) {
+            let (raw_label, instance) = Claim::assertion_label_from_link(&placeholder_uri.url());
+            let assigned_label = Claim::label_with_instance(&raw_label, instance);
 
             let da_size = da.reserve_size()?;
             let da_data = if _sync {
-                da.content(&label, Some(da_size), preliminary_claim)?
+                da.content(&assigned_label, Some(da_size), preliminary_claim)?
             } else {
-                da.content(&label, Some(da_size), preliminary_claim).await?
+                da.content(&assigned_label, Some(da_size), preliminary_claim)
+                    .await?
             };
 
             match da_data {
                 DynamicAssertionContent::Cbor(data) => {
                     final_assertions
-                        .push((instance, UserCbor::new(&base_label, data).to_assertion()?));
+                        .push((instance, UserCbor::new(&raw_label, data).to_assertion()?));
                 }
                 DynamicAssertionContent::Json(data) => {
-                    final_assertions
-                        .push((instance, User::new(&base_label, &data).to_assertion()?));
+                    final_assertions.push((instance, User::new(&raw_label, &data).to_assertion()?));
                 }
                 DynamicAssertionContent::Binary(format, data) => {
-                    //final_assertions.push(EmbeddedData::to_binary_assertion(&EmbeddedData::new(&label, format, data))?);
+                    //final_assertions.push(EmbeddedData::to_binary_assertion(&EmbeddedData::new(&assigned_label, format, data))?);
                 }
             }
         }
@@ -2404,5 +2545,30 @@ impl std::fmt::Display for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let report = &ManifestStoreReport::from_store(self).unwrap_or_default();
         f.write_str(&format!("{}", report))
+    }
+}
+
+#[cfg(test)]
+mod exact_placeholder_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::Store;
+
+    #[test]
+    fn exact_cbor_placeholder_hits_every_integer_width_boundary() {
+        assert!(Store::exact_cbor_placeholder(0).is_err());
+        let boundaries = (1..=30)
+            .chain(250..=265)
+            .chain(65_530..=65_546)
+            .chain([100_000]);
+        for target_len in boundaries {
+            let encoded = Store::exact_cbor_placeholder(target_len).unwrap();
+            assert_eq!(
+                encoded.len(),
+                target_len,
+                "placeholder CBOR length mismatch at target {target_len}"
+            );
+            let _: c2pa_cbor::Value = c2pa_cbor::from_slice(&encoded).unwrap();
+        }
     }
 }

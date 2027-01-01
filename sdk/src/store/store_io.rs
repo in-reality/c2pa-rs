@@ -303,9 +303,11 @@ impl Store {
 
         // add dynamic assertions placeholders to the store
         let dynamic_assertions = signer.dynamic_assertions();
-        if !dynamic_assertions.is_empty() {
-            self.add_dynamic_assertion_placeholders(&dynamic_assertions)?;
-        }
+        let placeholder_uris = if !dynamic_assertions.is_empty() {
+            self.add_dynamic_assertion_placeholders(&dynamic_assertions)?
+        } else {
+            Vec::new()
+        };
 
         // add a Merkle tree map for each init segment and its associated fragments
         for (i, init_path) in init_paths.iter().enumerate() {
@@ -408,43 +410,71 @@ impl Store {
         // update the BMFF hash in the final BMFFHash assertion containing the unique initHash values for each rendition
         pc.update_bmff_hash(bmff_hash)?;
 
-        // Write dynamic assertions only if placeholders were added during placeholder generation.
-        // We check if the dynamic assertion labels exist in the claim - if not, placeholders
-        // weren't added and we should skip writing to avoid size mismatches.
-        let dynamic_assertions = signer.dynamic_assertions();
+        // Write dynamic assertions using the single `dynamic_assertions` capture
+        // and authoritative `placeholder_uris` recorded before placeholder layout.
+        let mut dynamic_written = false;
         if !dynamic_assertions.is_empty() {
-            // Check if placeholders exist for these dynamic assertions
             let has_placeholders = {
                 let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-                dynamic_assertions
-                    .iter()
-                    .all(|da| pc.assertion_hashed_uri_from_label(&da.label()).is_some())
+                placeholder_uris.len() == dynamic_assertions.len()
+                    && placeholder_uris.iter().all(|uri| {
+                        let (raw_label, instance) = Claim::assertion_label_from_link(&uri.url());
+                        let assigned = Claim::label_with_instance(&raw_label, instance);
+                        pc.assertion_hashed_uri_from_label(&assigned).is_some()
+                    })
             };
 
             if has_placeholders {
-                let mut preliminary_claim = PartialClaim::default();
-                {
+                let excluded_labels = Self::dynamic_assertion_placeholder_labels(&placeholder_uris);
+                let mut preliminary_claim = {
                     let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-                    for assertion in pc.assertions() {
-                        preliminary_claim.add_assertion(assertion);
-                    }
-                }
+                    PartialClaim::from_claim(pc, &excluded_labels)
+                };
 
-                self.write_dynamic_assertions(&dynamic_assertions, &mut preliminary_claim)?;
+                dynamic_written = self.write_dynamic_assertions(
+                    &dynamic_assertions,
+                    &placeholder_uris,
+                    &mut preliminary_claim,
+                )?;
             }
         }
 
+        let base_reserve_size = signer.reserve_size();
+        let sig_reserve_size = if dynamic_written {
+            if signer.direct_cose_handling() {
+                let current_len = self.to_jumbf_internal(base_reserve_size)?.len();
+                if current_len > unsigned_jumbf.len() {
+                    return Err(Error::BadParam(format!(
+                        "dynamic assertions caused manifest size ({current_len} bytes) to exceed placeholder size ({} bytes)",
+                        unsigned_jumbf.len()
+                    )));
+                }
+                base_reserve_size
+            } else {
+                self.adjusted_signature_reserve_size(unsigned_jumbf.len(), base_reserve_size)?
+            }
+        } else {
+            base_reserve_size
+        };
+
         // sign the claim
         let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-        let sig = self.sign_claim(pc, signer, signer.reserve_size(), context)?;
+        let sig = self.sign_claim(pc, signer, sig_reserve_size, context)?;
 
         // update the provenance claim with the signature so it gets saved in the manifest
         let pc = self.provenance_claim_mut().ok_or(Error::ClaimEncoding)?;
         pc.set_signature_val(sig);
 
         // regenerate the JUMBF with the signature
-        let final_jumbf = self.to_jumbf_internal(signer.reserve_size())?;
+        let final_jumbf = self.to_jumbf_internal(sig_reserve_size)?;
         if final_jumbf.len() != unsigned_jumbf.len() {
+            if dynamic_written {
+                return Err(Error::BadParam(format!(
+                    "signed manifest size ({} bytes) does not match placeholder size ({} bytes)",
+                    final_jumbf.len(),
+                    unsigned_jumbf.len()
+                )));
+            }
             return Err(Error::JumbfCreationError);
         }
 
@@ -488,52 +518,91 @@ impl Store {
         let settings = context.settings();
         let dynamic_assertions = signer.dynamic_assertions();
 
-        // Add dynamic assertion placeholders (URIs no longer needed, we use da.label() directly)
-        if _sync {
-            self.add_dynamic_assertion_placeholders(&dynamic_assertions)?;
+        // Add dynamic assertion placeholders
+        let placeholder_uris = if _sync {
+            self.add_dynamic_assertion_placeholders(&dynamic_assertions)?
         } else {
             self.add_dynamic_assertion_placeholders_async(&dynamic_assertions)
-                .await?;
-        }
+                .await?
+        };
 
         let threshold = settings.core.backing_store_memory_threshold_in_mb;
 
         let input_len = io_utils::stream_len(input_stream)?;
         let mut intermediate_stream = io_utils::stream_with_fs_fallback(threshold, input_len)?;
 
+        let base_reserve_size = signer.reserve_size();
         #[allow(unused_mut)] // Not mutable in the non-async case.
-        self.start_save_stream(
+        let placeholder_jumbf = self.start_save_stream(
             format,
             input_stream,
             &mut intermediate_stream,
-            signer.reserve_size(),
+            base_reserve_size,
             context,
         )?;
         intermediate_stream.rewind()?;
 
-        let mut preliminary_claim = PartialClaim::default();
-        {
-            let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
-            for assertion in pc.assertions() {
-                preliminary_claim.add_assertion(assertion);
-            }
-        }
-
         // Now add the dynamic assertions and update the JUMBF.
-        let modified = if _sync {
-            self.write_dynamic_assertions(&dynamic_assertions, &mut preliminary_claim)
-        } else {
-            self.write_dynamic_assertions_async(&dynamic_assertions, &mut preliminary_claim)
+        let modified = if !dynamic_assertions.is_empty() {
+            let excluded_labels = Self::dynamic_assertion_placeholder_labels(&placeholder_uris);
+            let mut preliminary_claim = {
+                let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
+                PartialClaim::from_claim(pc, &excluded_labels)
+            };
+
+            if _sync {
+                self.write_dynamic_assertions(
+                    &dynamic_assertions,
+                    &placeholder_uris,
+                    &mut preliminary_claim,
+                )
+            } else {
+                self.write_dynamic_assertions_async(
+                    &dynamic_assertions,
+                    &placeholder_uris,
+                    &mut preliminary_claim,
+                )
                 .await
-        }?;
+            }?
+        } else {
+            false
+        };
+
+        let (is_compressed, is_embedded) = {
+            let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
+            (
+                pc.compressed(),
+                !matches!(
+                    pc.remote_manifest(),
+                    RemoteManifest::SideCar | RemoteManifest::Remote(_)
+                ),
+            )
+        };
+
+        let sig_reserve_size = if modified && !is_compressed && is_embedded {
+            if signer.direct_cose_handling() {
+                let current_len = self.to_jumbf_internal(base_reserve_size)?.len();
+                if current_len > placeholder_jumbf.len() {
+                    return Err(Error::BadParam(format!(
+                        "dynamic assertions caused manifest size ({current_len} bytes) to exceed placeholder size ({} bytes)",
+                        placeholder_jumbf.len()
+                    )));
+                }
+                base_reserve_size
+            } else {
+                self.adjusted_signature_reserve_size(placeholder_jumbf.len(), base_reserve_size)?
+            }
+        } else {
+            base_reserve_size
+        };
 
         context.check_progress(ProgressPhase::Signing, 1, 1)?;
 
         let pc = self.provenance_claim().ok_or(Error::ClaimEncoding)?;
         let sig = if _sync {
-            self.sign_claim(pc, signer, signer.reserve_size(), context)
+            self.sign_claim(pc, signer, sig_reserve_size, context)
         } else {
-            self.sign_claim_async(pc, signer, signer.reserve_size(), context)
+            self.sign_claim_async(pc, signer, sig_reserve_size, context)
                 .await
         }?;
 
@@ -542,7 +611,16 @@ impl Store {
         pc.set_signature_val(sig.clone());
 
         // update the JUMBF with the signature
-        let jumbf_bytes = self.to_jumbf_internal(signer.reserve_size())?;
+        let jumbf_bytes = self.to_jumbf_internal(sig_reserve_size)?;
+
+        if modified && !is_compressed && is_embedded && jumbf_bytes.len() != placeholder_jumbf.len()
+        {
+            return Err(Error::BadParam(format!(
+                "signed manifest size ({} bytes) does not match placeholder size ({} bytes)",
+                jumbf_bytes.len(),
+                placeholder_jumbf.len()
+            )));
+        }
 
         output_stream.rewind()?;
         match self.finish_save_stream(
