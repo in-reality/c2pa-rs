@@ -130,7 +130,8 @@ where
 pub trait AssertionCbor: Serialize + DeserializeOwned + AssertionBase {
     fn to_cbor_assertion(&self) -> Result<Assertion> {
         let data = AssertionData::Cbor(
-            c2pa_cbor::to_vec(self).map_err(|err| Error::AssertionEncoding(err.to_string()))?,
+            c2pa_cbor::to_vec_deterministic(self)
+                .map_err(|err| Error::AssertionEncoding(err.to_string()))?,
         );
         Ok(Assertion::new(self.label(), self.version(), data).set_content_type("application/cbor"))
     }
@@ -735,5 +736,56 @@ pub mod tests {
             json.get("int_array").unwrap(),
             &serde_json::json!([5, 6, 7, 8])
         );
+    }
+
+    #[test]
+    fn test_deterministic_cbor_actions_parameters() {
+        let entries: Vec<(&str, serde_json::Value)> = vec![
+            ("z", serde_json::json!("last-short")),
+            ("a", serde_json::json!("first-short")),
+            ("bb", serde_json::json!(2)),
+            ("aa", serde_json::json!(1)),
+            (
+                "nested",
+                serde_json::json!({"zebra": 1, "alpha": 2, "mid": 3}),
+            ),
+            ("alpha_key", serde_json::json!(true)),
+            ("omega_key", serde_json::json!(false)),
+            ("k01", serde_json::json!("v01")),
+            ("k02", serde_json::json!("v02")),
+            ("k03", serde_json::json!("v03")),
+            ("k04", serde_json::json!("v04")),
+            ("k05", serde_json::json!("v05")),
+            ("k06", serde_json::json!("v06")),
+            ("k07", serde_json::json!("v07")),
+            ("k08", serde_json::json!("v08")),
+            ("k09", serde_json::json!("v09")),
+        ];
+
+        let build = |reverse: bool| -> Vec<u8> {
+            let mut action = Action::new("c2pa.edited");
+            let iter: Box<dyn Iterator<Item = &(&str, serde_json::Value)>> = if reverse {
+                Box::new(entries.iter().rev())
+            } else {
+                Box::new(entries.iter())
+            };
+            for (key, value) in iter {
+                action = action
+                    .set_parameter((*key).to_owned(), value.clone())
+                    .unwrap();
+            }
+            Actions::new()
+                .add_action(action)
+                .to_assertion()
+                .unwrap()
+                .data()
+                .to_vec()
+        };
+
+        let expected = build(false);
+        for _ in 0..32 {
+            assert_eq!(build(false), expected);
+            assert_eq!(build(true), expected);
+        }
     }
 }

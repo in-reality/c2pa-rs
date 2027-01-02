@@ -468,3 +468,49 @@ caused `Reader::json()` / `Reader::json_checked()` to fail with
 `Encoding error: u64 value ... too large for i64` on manifests containing
 spec-valid UTF-8 JSON assertions with unsigned 64-bit integers above `i64::MAX`.
 Drop once upstream `contentauth/c2pa-cbor#39` lands.
+
+---
+
+## Deterministic CBOR assertions and single-pass dynamic assertion signing
+
+**Where:** `sdk/src/assertion.rs`, `sdk/src/dynamic_assertion.rs`,
+`sdk/src/claim/claim_core.rs`, `sdk/src/store/store_core.rs`,
+`sdk/src/store/store_io.rs`, `sdk/tests/single_pass_dynamic_assertions.rs`.
+
+**What:**
+- Switched `AssertionCbor::to_cbor_assertion` from `c2pa_cbor::to_vec` to
+  `c2pa_cbor::to_vec_deterministic` so map-backed assertion fields (such as
+  `ActionParameters::common`) serialize identically across repeated passes.
+- Extended `PartialClaim` with finalized active-claim assertion snapshots
+  (`PartialAssertion`, `PartialAssertionKind`, `PartialIngredient`,
+  `finalized_assertions()`, `find_finalized_assertion()`, `ingredients()`,
+  `data_hash()`, and `bmff_hash()` preserving `bmff_version`) while keeping
+  `PartialClaim::assertions()` backward-compatible. Snapshots are populated
+  after hard-binding finalization across `sign_manifest`, `save_to_stream`
+  (sync and async, only when dynamic assertions are present), and
+  `save_to_bmff_fragmented`, strictly excluding unfinalized dynamic assertion
+  placeholders via the authoritative `placeholder_uris` returned by
+  `add_dynamic_assertion_placeholders`.
+- Added backward-compatible `is_created() -> bool` (default `false`) to
+  `DynamicAssertion` and `AsyncDynamicAssertion`, matched base labels in
+  `created_assertion_labels`, rejected instance-suffixed dynamic assertion
+  labels (`__N`) fail-closed, matched dynamic assertion replacement 1:1 by
+  assigned `(raw_label, instance)` from `placeholder_uris`, and tightened
+  `Claim::next_instance` and `Claim::update_assertion` to exact label/URI
+  matching instead of substring `.contains()`.
+- Replaced dynamic assertion placeholder synthesis with exact-length valid CBOR
+  across all CBOR integer-width boundaries (`23->24`, `255->256`,
+  `65535->65536`), reused a single `signer.dynamic_assertions()` capture in
+  `save_to_bmff_fragmented`, and absorbed dynamic assertion underfill on
+  embedded uncompressed streams (`!direct_cose_handling()`) into standard
+  `c2pa.signature` COSE padding while failing closed on overfill or
+  unreconcilable placeholder size mismatches and keeping non-embedded sidecar
+  (`no_embed`) manifests compact.
+
+**Why:** Single-pass dynamic assertions that cryptographically bind finalized
+sibling assertion bytes, ingredient manifest hashes, and post-layout hard
+bindings (`c2pa.hash.data` / `c2pa.hash.bmff.v3`) need deterministic CBOR
+serialization, an exact finalized claim snapshot excluding unfinalized
+placeholders, deterministic `created_assertions` placement, and exact
+embedded placeholder-length preservation without injecting schema padding into
+dynamic assertions or corrupting stream exclusions / BMFF chunk offsets.

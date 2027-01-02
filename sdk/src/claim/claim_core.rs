@@ -1257,7 +1257,10 @@ impl Claim {
                 .as_ref()
                 .and_then(|c| c.settings().builder.created_assertion_labels.as_ref())
             {
-                if created_assertions.iter().any(|label| label == base_label) {
+                if created_assertions
+                    .iter()
+                    .any(|label| labels::base(label) == base_label)
+                {
                     ClaimAssertionType::Created
                 } else {
                     ClaimAssertionType::Gathered
@@ -1580,13 +1583,14 @@ impl Claim {
 
         let target_label = target_assertion.label();
         let target_hash = target_assertion.hash();
+        let target_suffix = format!("{ASSERTIONS}/{target_label}");
 
         // Replace the existing hash in the hashed URI reference
         // with the newly-calculated hash.
         let Some(f) = self
             .assertions
             .iter_mut()
-            .find(|f| f.url().contains(&target_label) && vec_compare(&f.hash(), &original_hash))
+            .find(|f| f.url().ends_with(&target_suffix) && vec_compare(&f.hash(), &original_hash))
         else {
             return Err(Error::NotFound);
         };
@@ -1598,7 +1602,7 @@ impl Claim {
         if let Some(f) = self
             .created_assertions
             .iter_mut()
-            .find(|f| f.url().contains(&target_label) && vec_compare(&f.hash(), &original_hash))
+            .find(|f| f.url().ends_with(&target_suffix) && vec_compare(&f.hash(), &original_hash))
         {
             // Replace existing hash with newly-calculated hash.
             f.update_hash(target_hash.to_vec());
@@ -1606,8 +1610,9 @@ impl Claim {
 
         // fix up ClaimV2 URI reference for gathered assertions
         if let Some(f) = self.gathered_assertions.as_mut().and_then(|ga| {
-            ga.iter_mut()
-                .find(|f| f.url().contains(&target_label) && vec_compare(&f.hash(), &original_hash))
+            ga.iter_mut().find(|f| {
+                f.url().ends_with(&target_suffix) && vec_compare(&f.hash(), &original_hash)
+            })
         }) {
             f.update_hash(target_hash.to_vec())
         };
@@ -2414,7 +2419,7 @@ impl Claim {
         match self
             .assertion_store
             .iter()
-            .filter(|&x| x.assertion.label().contains(&label))
+            .filter(|&x| x.assertion.label() == label)
             .map(|x| {
                 let (_l, i) = Claim::assertion_label_from_link(&x.label());
                 i
